@@ -1623,6 +1623,16 @@ class LoanViewSet(DataIsolationMixin, viewsets.ModelViewSet):
             status="PENDING",
         )
 
+        if loan.employee and loan.employee.manager:
+            try:
+                Notification.objects.create(
+                    recipient=loan.employee.manager,
+                    title="New EMI Relief Request",
+                    message=f"{loan.employee.first_name} {loan.employee.last_name} ({loan.employee.code}) requested EMI relief for {target_inst.period}.",
+                )
+            except Exception:
+                pass
+
         return Response(
             {
                 "status": "success",
@@ -1643,10 +1653,17 @@ class LoanViewSet(DataIsolationMixin, viewsets.ModelViewSet):
 
         if not is_ceo_user(user):
             emp_profile = getattr(user, "employee_profile", None)
-            if emp_profile:
-                qs = qs.filter(employee=emp_profile)
-            else:
-                qs = qs.none()
+            dyn_role = getattr(emp_profile, "dynamic_role", None) if emp_profile else None
+            can_approve_loans = bool(
+                user.is_superuser
+                or (dyn_role and (dyn_role.can_approve or dyn_role.permissions.get("Loans & Advances", {}).get("approve")))
+            )
+            if not can_approve_loans:
+                if emp_profile:
+                    from django.db.models import Q
+                    qs = qs.filter(Q(employee=emp_profile) | Q(employee__manager=emp_profile))
+                else:
+                    qs = qs.none()
 
         return Response(EmiReliefRequestSerializer(qs, many=True).data)
 
@@ -1654,15 +1671,24 @@ class LoanViewSet(DataIsolationMixin, viewsets.ModelViewSet):
     def decide_relief(self, request, pk=None):
         from authentication.permissions import is_ceo_user
 
-        if not is_ceo_user(request.user):
+        loan = self.get_object()
+        emp_profile = getattr(request.user, "employee_profile", None)
+        dyn_role = getattr(emp_profile, "dynamic_role", None) if emp_profile else None
+        is_reporting_mgr = bool(emp_profile and loan.employee and loan.employee.manager_id == emp_profile.id)
+        has_approve_perm = bool(
+            request.user.is_superuser
+            or is_ceo_user(request.user)
+            or is_reporting_mgr
+            or (dyn_role and (dyn_role.can_approve or dyn_role.permissions.get("Loans & Advances", {}).get("approve")))
+        )
+
+        if not has_approve_perm:
             return Response(
                 {
-                    "error": "Permission denied. Only Executive Management / CEO can approve or reject EMI relief."
+                    "error": "Permission denied. Only the reporting manager or an authorized approver can approve or reject EMI relief."
                 },
                 status=403,
             )
-
-        loan = self.get_object()
         relief_id = request.data.get("relief_id")
         decision = (request.data.get("decision") or "").upper()
         strategy = request.data.get("strategy", "EXTEND_TENURE")
@@ -1688,6 +1714,15 @@ class LoanViewSet(DataIsolationMixin, viewsets.ModelViewSet):
             relief_req.decided_by = decided_by
             relief_req.decided_at = timezone.now()
             relief_req.save()
+            if loan.employee:
+                try:
+                    Notification.objects.create(
+                        recipient=loan.employee,
+                        title="EMI Relief Request Rejected",
+                        message=f"Your EMI relief request for {relief_req.installment.period if relief_req.installment else 'loan'} was rejected. Remarks: {relief_req.decision_remarks}",
+                    )
+                except Exception:
+                    pass
             return Response(
                 {
                     "status": "success",
@@ -1870,6 +1905,15 @@ class SalaryAdvanceViewSet(DataIsolationMixin, viewsets.ModelViewSet):
             status="Pending",
         )
         advance.generate_schedule(start_period)
+        if advance.employee and advance.employee.manager:
+            try:
+                Notification.objects.create(
+                    recipient=advance.employee.manager,
+                    title="New Salary Advance Request",
+                    message=f"{advance.employee.first_name} {advance.employee.last_name} ({advance.employee.code}) requested a salary advance of ₹{advance.amount}.",
+                )
+            except Exception:
+                pass
 
     @action(detail=True, methods=["post"], url_path="approve")
     def approve(self, request, pk=None):
@@ -1889,6 +1933,15 @@ class SalaryAdvanceViewSet(DataIsolationMixin, viewsets.ModelViewSet):
         if hasattr(request.user, "employee_profile"):
             advance.approved_by = request.user.employee_profile
         advance.save()
+        if advance.employee:
+            try:
+                Notification.objects.create(
+                    recipient=advance.employee,
+                    title="Salary Advance Approved",
+                    message=f"Your salary advance request of ₹{advance.amount} has been approved.",
+                )
+            except Exception:
+                pass
         return Response(self.get_serializer(advance).data)
 
     @action(detail=True, methods=["post"], url_path="disburse")
@@ -1917,6 +1970,15 @@ class SalaryAdvanceViewSet(DataIsolationMixin, viewsets.ModelViewSet):
         advance.save()
 
         advance.generate_schedule(start_period)
+        if advance.employee and advance.employee.manager:
+            try:
+                Notification.objects.create(
+                    recipient=advance.employee.manager,
+                    title="New Salary Advance Request",
+                    message=f"{advance.employee.first_name} {advance.employee.last_name} ({advance.employee.code}) requested a salary advance of ₹{advance.amount}.",
+                )
+            except Exception:
+                pass
         return Response(self.get_serializer(advance).data)
 
     @action(detail=True, methods=["post"], url_path="reject")
