@@ -1602,11 +1602,17 @@ class EmployeeViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                 emp.user.save()
 
                 dispatched = False
+                delivery_method = request.data.get("delivery_method", "email")
+                if delivery_method in ("phone", "sms"):
+                    delivery_method = "sms"
+                else:
+                    delivery_method = "email"
+
                 try:
                     from core.notifications import NotificationService
 
                     res = NotificationService.send_credentials(
-                        emp, new_password, delivery_method="auto"
+                        emp, new_password, delivery_method=delivery_method
                     )
                     if res.get("email_sent") or res.get("sms_sent"):
                         sent_count += 1
@@ -2430,19 +2436,64 @@ class EmployeeExitViewSet(DataIsolationMixin, viewsets.ModelViewSet):
     rbac_module = "Manage Exits"
     queryset = EmployeeExit.objects.all()
     serializer_class = EmployeeExitSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        emp = getattr(user, "employee_profile", None)
+        dyn_role = getattr(emp, "dynamic_role", None) if emp else None
+        has_manage_exits = bool(
+            user.is_superuser
+            or (dyn_role and dyn_role.permissions.get("Manage Exits", {}).get("view"))
+        )
+        if not has_manage_exits and emp:
+            from django.db.models import Q
+            return EmployeeExit.objects.filter(
+                Q(employee=emp) | Q(employee__manager=emp)
+            ).order_by("-id")
+        return super().get_queryset()
+
+    @action(detail=False, methods=["get"], url_path="reporting-persons")
+    def reporting_persons(self, request):
+        user = request.user
+        emp = getattr(user, "employee_profile", None)
+        if not emp or not emp.manager:
+            return Response([])
+        mgr = emp.manager
+        return Response([
+            {
+                "id": mgr.id,
+                "first_name": mgr.first_name,
+                "last_name": mgr.last_name,
+                "code": mgr.code,
+                "designation_name": mgr.designation.title if mgr.designation else "",
+            }
+        ])
 
     def create(self, request, *args, **kwargs):
-        emp_id = request.data.get("employee")
+        data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+        emp_id = data.get("employee")
+        if not emp_id:
+            emp = getattr(request.user, "employee_profile", None)
+            if emp:
+                emp_id = emp.id
+                data["employee"] = emp_id
+
         if emp_id:
             existing = EmployeeExit.objects.filter(employee_id=emp_id).first()
             if existing:
                 serializer = self.get_serializer(
-                    existing, data=request.data, partial=True
+                    existing, data=data, partial=True
                 )
                 serializer.is_valid(raise_exception=True)
                 self.perform_create(serializer)
                 return Response(serializer.data, status=status.HTTP_200_OK)
-        return super().create(request, *args, **kwargs)
+
+        serializer = self.get_serializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
     def perform_create(self, serializer):
         exit_process = serializer.save()

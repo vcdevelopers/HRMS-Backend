@@ -90,10 +90,6 @@ def is_ceo_user(user):
     if emp.role == "super_admin":
         return True
 
-    # 1. Direct Employee Code Check
-    if emp.code == "CEO001":
-        return True
-
     # 2. Dynamic Role Name Check
     if emp.dynamic_role and "ceo" in str(emp.dynamic_role.name).lower():
         return True

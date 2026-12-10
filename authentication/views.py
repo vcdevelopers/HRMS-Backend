@@ -143,33 +143,50 @@ class PasswordResetRequestView(APIView):
             otp = PasswordResetOTP.generate_otp(user)
             emp = getattr(user, 'employee_profile', None)
             phone = emp.phone if emp else None
-            
-            # If user entered a phone number or employee has phone, dispatch via SMS
-            import re
-            is_phone_input = bool(re.search(r'\d{6,}', identifier)) and '@' not in identifier
-            
-            if (is_phone_input or not user.email) and phone:
-                channel = "sms"
+            site = getattr(emp, 'site', None) if emp else None
+
+            if site and getattr(site, 'enable_whatsapp_otp', False):
+                if not phone:
+                    return Response(
+                        {"error": "Phone number not found for this user."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                from .whatsapp_utils import send_gupshup_whatsapp
+                ok, err = send_gupshup_whatsapp(phone, site.gupshup_otp_template or "", [otp])
+                if not ok:
+                    return Response(
+                        {"error": err or "Failed to send OTP via WhatsApp."},
+                        status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    )
+                channel = "whatsapp"
                 masked = phone[:3] + '****' + phone[-3:] if len(phone) > 6 else phone
-                from core.jio_sms import JioSMSService
-                JioSMSService.send_otp_sms(phone, otp)
             else:
-                if user.email:
-                    masked = user.email[:2] + '***@' + user.email.split('@')[-1]
-                    try:
-                        send_mail(
-                            "Password Reset OTP",
-                            f"Your OTP for password reset is: {otp}\n\nThis OTP is valid for 10 minutes.",
-                            settings.DEFAULT_FROM_EMAIL,
-                            [user.email],
-                            fail_silently=True,
-                        )
-                    except Exception:
-                        pass
-                if phone:
+                # If user entered a phone number or employee has phone, dispatch via SMS
+                import re
+                is_phone_input = bool(re.search(r'\d{6,}', identifier)) and '@' not in identifier
+                
+                if (is_phone_input or not user.email) and phone:
+                    channel = "sms"
+                    masked = phone[:3] + '****' + phone[-3:] if len(phone) > 6 else phone
                     from core.jio_sms import JioSMSService
                     JioSMSService.send_otp_sms(phone, otp)
-                    channel = "both"
+                else:
+                    if user.email:
+                        masked = user.email[:2] + '***@' + user.email.split('@')[-1]
+                        try:
+                            send_mail(
+                                "Password Reset OTP",
+                                f"Your OTP for password reset is: {otp}\n\nThis OTP is valid for 10 minutes.",
+                                settings.DEFAULT_FROM_EMAIL,
+                                [user.email],
+                                fail_silently=True,
+                            )
+                        except Exception:
+                            pass
+                    if phone:
+                        from core.jio_sms import JioSMSService
+                        JioSMSService.send_otp_sms(phone, otp)
+                        channel = "both"
                     
         return Response({
             "message": "If the account exists, an OTP has been sent.",

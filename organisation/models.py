@@ -58,6 +58,9 @@ class Site(models.Model):
     radius = models.IntegerField(default=150)
     qr_enabled = models.BooleanField(default=True)
     face_enabled = models.BooleanField(default=True)
+    enable_whatsapp_otp = models.BooleanField(default=False, help_text="Send OTP and passwords via WhatsApp instead of Email")
+    gupshup_otp_template = models.CharField(max_length=255, blank=True, null=True, help_text="Gupshup Template Name/ID for OTP")
+    gupshup_password_template = models.CharField(max_length=255, blank=True, null=True, help_text="Gupshup Template Name/ID for Password notifications")
     is_saturday_working = models.BooleanField(default=False)
     is_sunday_working = models.BooleanField(default=False, help_text="Allow shift assignment and attendance on Sundays for this site")
     split_shift_incomplete_policy = models.CharField(
