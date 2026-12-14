@@ -4,7 +4,7 @@ from .models import (
     SalaryStructure, ComponentRule, RuleDependency, RuleChangeLog, TaxRegimeSlab,
     PayrollRun, Payslip, PayslipLineItem, PayslipAllocationSnapshot,
     SimulatedPayslip, SimulatedLineItem, PayrollException, RetroPayrollEntry,
-    Loan, LoanInstallment, EmiReliefRequest, Reimbursement, ComplianceReport
+    Loan, LoanInstallment, EmiReliefRequest, SalaryAdvance, SalaryAdvanceInstallment, Reimbursement, ComplianceReport, PreviousEmployerIncome
 )
 
 # Core & Audit
@@ -38,7 +38,10 @@ admin.site.register(RetroPayrollEntry)
 admin.site.register(Loan)
 admin.site.register(LoanInstallment)
 admin.site.register(EmiReliefRequest)
+admin.site.register(SalaryAdvance)
+admin.site.register(SalaryAdvanceInstallment)
 admin.site.register(Reimbursement)
 
 # Compliance
 admin.site.register(ComplianceReport)
+admin.site.register(PreviousEmployerIncome)

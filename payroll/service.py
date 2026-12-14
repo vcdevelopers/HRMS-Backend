@@ -656,6 +656,20 @@ class PayrollService:
                             str(getattr(employee, "tax_saving_deductions", "0.00"))
                         )
 
+                        ytd_gross = Decimal(str(context.get("ytd_gross", 0)))
+                        ytd_tax_paid = Decimal(str(context.get("ytd_tds", 0)))
+                        try:
+                            from payroll.models import PreviousEmployerIncome
+                            prev_rec = PreviousEmployerIncome.objects.filter(
+                                employee_id=employee.id, has_previous_income=True
+                            ).first()
+                            if prev_rec:
+                                ytd_gross += Decimal(str(prev_rec.previous_gross_salary or 0))
+                                if prev_rec.tds_paid_previously:
+                                    ytd_tax_paid += Decimal(str(prev_rec.previous_tds_amount or 0))
+                        except Exception:
+                            pass
+
                         val = calculate_tds(
                             ytd_gross,
                             ytd_tax_paid,
@@ -751,9 +765,22 @@ class PayrollService:
                         else timezone.now().month
                     )
                     remaining_months = max(1, 12 - ((cur_month - 4) % 12))
+                    prev_gross_2 = Decimal("0.00")
+                    prev_tds_2 = Decimal("0.00")
+                    try:
+                        from payroll.models import PreviousEmployerIncome
+                        prev_rec = PreviousEmployerIncome.objects.filter(
+                            employee_id=employee.id, has_previous_income=True
+                        ).first()
+                        if prev_rec:
+                            prev_gross_2 = Decimal(str(prev_rec.previous_gross_salary or 0))
+                            if prev_rec.tds_paid_previously:
+                                prev_tds_2 = Decimal(str(prev_rec.previous_tds_amount or 0))
+                    except Exception:
+                        pass
                     tds_val = calculate_tds(
-                        Decimal("0.00"),
-                        Decimal("0.00"),
+                        prev_gross_2,
+                        prev_tds_2,
                         total_gross,
                         remaining_months,
                         regime=getattr(employee, "tax_regime", "New"),
@@ -1055,6 +1082,17 @@ class PayrollService:
                                 else timezone.now().month
                             )
                             remaining_months = max(1, 12 - ((cur_month - 4) % 12))
+                            try:
+                                from payroll.models import PreviousEmployerIncome
+                                prev_rec = PreviousEmployerIncome.objects.filter(
+                                    employee_id=employee.id, has_previous_income=True
+                                ).first()
+                                if prev_rec:
+                                    ytd_gross += Decimal(str(prev_rec.previous_gross_salary or 0))
+                                    if prev_rec.tds_paid_previously:
+                                        ytd_tax_paid += Decimal(str(prev_rec.previous_tds_amount or 0))
+                            except Exception:
+                                pass
                             new_tds = calculate_tds(
                                 ytd_gross,
                                 ytd_tax_paid,

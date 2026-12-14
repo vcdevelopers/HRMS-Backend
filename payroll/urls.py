@@ -6,7 +6,8 @@ from .views import (
     PayslipPDFView, PayslipEmailView, PayrollPreviewAPIView, Form16DocumentViewSet,
     CTCImportHistoryViewSet, ImportCTCTemplateView, ImportCTCAPIView,
     WalletPolicyViewSet, EmployeeWalletViewSet,
-    DisciplinaryInfractionCategoryViewSet, EmployeeDisciplinaryMemoViewSet
+    DisciplinaryInfractionCategoryViewSet, EmployeeDisciplinaryMemoViewSet,
+    PreviousEmployerIncomeViewSet
 )
 
 router = DefaultRouter()
@@ -23,6 +24,7 @@ router.register(r'wallet-policies', WalletPolicyViewSet, basename='wallet-policy
 router.register(r'wallets', EmployeeWalletViewSet, basename='employee-wallet')
 router.register(r'disciplinary-categories', DisciplinaryInfractionCategoryViewSet, basename='disciplinary-category')
 router.register(r'disciplinary-memos', EmployeeDisciplinaryMemoViewSet, basename='disciplinary-memo')
+router.register(r'previous-employer-income', PreviousEmployerIncomeViewSet, basename='previous-employer-income')
 
 urlpatterns = [
     path('import-ctc/upload/', ImportCTCAPIView.as_view(), name='import-ctc-upload'),

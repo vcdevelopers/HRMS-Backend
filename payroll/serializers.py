@@ -687,3 +687,11 @@ class EmiReliefRequestSerializer(serializers.ModelSerializer):
         if obj.decided_by:
             return f"{obj.decided_by.first_name} {obj.decided_by.last_name}".strip()
         return ""
+
+
+from .models import PreviousEmployerIncome
+
+class PreviousEmployerIncomeSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PreviousEmployerIncome
+        fields = "__all__"

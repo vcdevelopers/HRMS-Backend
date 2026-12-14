@@ -2548,10 +2548,37 @@ class SalarySlipAPIView(APIView):
                     if first_ent:
                         entity_name = first_ent.name
 
+                prev_emp_rec = PreviousEmployerIncome.objects.filter(
+                    employee_id=emp.id, has_previous_income=True
+                ).first()
+                prev_emp_gross = (
+                    float(prev_emp_rec.previous_gross_salary or 0)
+                    if prev_emp_rec
+                    else 0.0
+                )
+                if prev_emp_rec and not prev_emp_rec.tds_paid_previously and prev_emp_gross > 0:
+                    from decimal import Decimal
+                    from payroll.engine import calculate_tds
+                    cur_month = int(period.split("-")[1])
+                    rem_months = max(1, 12 - ((cur_month - 4) % 12))
+                    prev_emp_tds = float(
+                        calculate_tds(
+                            Decimal(str(prev_emp_gross)),
+                            Decimal("0.00"),
+                            Decimal("0.00"),
+                            rem_months,
+                            getattr(emp, "tax_regime", "New"),
+                        )
+                    )
+                else:
+                    prev_emp_tds = 0.0
+
                 slips.append(
                     {
                         "id": slip.id,
                         "empId": emp.id,
+                        "previousEmployerTds": prev_emp_tds,
+                        "previousEmployerGross": prev_emp_gross,
                         "firstName": emp.first_name,
                         "lastName": emp.last_name,
                         "code": emp.code,
@@ -4281,3 +4308,19 @@ class EmployeeDisciplinaryMemoViewSet(viewsets.ModelViewSet):
                 "total_count": total_count,
             }
         )
+
+
+from .models import PreviousEmployerIncome
+from .serializers import PreviousEmployerIncomeSerializer
+
+class PreviousEmployerIncomeViewSet(viewsets.ModelViewSet):
+    queryset = PreviousEmployerIncome.objects.all()
+    serializer_class = PreviousEmployerIncomeSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        emp_id = self.request.query_params.get("employee")
+        if emp_id:
+            qs = qs.filter(employee_id=emp_id)
+        return qs

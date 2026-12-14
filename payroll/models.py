@@ -1078,3 +1078,52 @@ class EmployeeDisciplinaryMemo(models.Model):
 
     def __str__(self):
         return f"Memo #{self.id}: {self.employee} - {self.infraction_reason} (₹{self.amount}) [{self.status}]"
+
+
+class PreviousEmployerIncome(models.Model):
+    """
+    Captures mid-year joiner's previous employer salary & TDS (Form 12B)
+    for accurate annual tax and monthly TDS proration.
+    """
+    VERIFICATION_STATUS = [
+        ("Pending", "Pending"),
+        ("Verified", "Verified"),
+        ("Rejected", "Rejected"),
+    ]
+
+    employee = models.ForeignKey(
+        Employee, on_delete=models.CASCADE, related_name="previous_employer_incomes"
+    )
+    financial_year = models.CharField(
+        max_length=15, default="2026-27", help_text="e.g. 2026-27"
+    )
+    has_previous_income = models.BooleanField(default=False)
+    previous_employer_name = models.CharField(max_length=255, blank=True, default="")
+    previous_gross_salary = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal("0.00")
+    )
+    previous_pt_deducted = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("0.00")
+    )
+    previous_pf_deducted = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("0.00")
+    )
+    tds_paid_previously = models.BooleanField(default=False)
+    previous_tds_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal("0.00")
+    )
+    supporting_document = models.FileField(
+        upload_to="previous_employer_docs/", null=True, blank=True
+    )
+    verification_status = models.CharField(
+        max_length=20, choices=VERIFICATION_STATUS, default="Pending"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ("employee", "financial_year")
+        ordering = ["-updated_at"]
+
+    def __str__(self):
+        return f"{self.employee.code} ({self.financial_year}) - ₹{self.previous_gross_salary}"
