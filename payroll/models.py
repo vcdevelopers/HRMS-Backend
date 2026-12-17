@@ -1127,3 +1127,88 @@ class PreviousEmployerIncome(models.Model):
 
     def __str__(self):
         return f"{self.employee.code} ({self.financial_year}) - ₹{self.previous_gross_salary}"
+
+
+class NPSSubscription(models.Model):
+    """
+    Per-employee NPS opt-in configuration with independent Employee (max 10%)
+    and Employer (max 14%) contribution toggles and percentages.
+    """
+    employee = models.OneToOneField(
+        Employee, on_delete=models.CASCADE, related_name="nps_subscription"
+    )
+    is_opted_in = models.BooleanField(default=False)
+    pran_number = models.CharField(max_length=20, blank=True, default="")
+    employee_nps_enabled = models.BooleanField(default=True)
+    employee_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal("10.00")
+    )
+    employer_nps_enabled = models.BooleanField(default=True)
+    employer_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal("14.00")
+    )
+    retirement_age = models.PositiveIntegerField(default=60)
+    opted_in_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        if self.employee_percent < 0 or self.employee_percent > Decimal("10.00"):
+            raise ValidationError({"employee_percent": "Employee NPS contribution must be between 0% and 10%."})
+        if self.employer_percent < 0 or self.employer_percent > Decimal("14.00"):
+            raise ValidationError({"employer_percent": "Employer NPS contribution must be between 0% and 14%."})
+
+    def __str__(self):
+        return f"NPS({self.employee.code}) - Opted: {self.is_opted_in}"
+
+
+class NPSWalletLedger(models.Model):
+    """Tracks monthly NPS credits from payroll and withdrawals on exit."""
+    TX_TYPES = [("CREDIT", "Credit"), ("WITHDRAWAL", "Withdrawal")]
+
+    employee = models.ForeignKey(
+        Employee, on_delete=models.CASCADE, related_name="nps_ledger"
+    )
+    period = models.CharField(max_length=20, help_text="e.g. 2026-12")
+    basic_salary = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    employee_contribution = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    employer_contribution = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    total_credited = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    transaction_type = models.CharField(max_length=20, choices=TX_TYPES, default="CREDIT")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.employee.code} {self.period} {self.transaction_type} ₹{self.total_credited}"
+
+
+class NPSWithdrawalRequest(models.Model):
+    """Tracks NPS exit/retirement withdrawal requests per PFRDA rules."""
+    EXIT_TYPES = [
+        ("RETIREMENT", "Normal Retirement"),
+        ("RESIGNATION", "Early Exit / Resignation"),
+        ("PRAN_TRANSFER", "PRAN Transfer"),
+    ]
+    STATUS_CHOICES = [
+        ("Pending", "Pending"),
+        ("Approved", "Approved"),
+        ("Settled", "Settled"),
+        ("Rejected", "Rejected"),
+    ]
+
+    employee = models.ForeignKey(
+        Employee, on_delete=models.CASCADE, related_name="nps_withdrawals"
+    )
+    exit_type = models.CharField(max_length=20, choices=EXIT_TYPES, default="RESIGNATION")
+    total_corpus = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    lump_sum_amount = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    annuity_amount = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Pending")
+    remarks = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.employee.code} - {self.exit_type} (₹{self.total_corpus})"

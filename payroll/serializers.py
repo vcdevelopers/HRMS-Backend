@@ -695,3 +695,33 @@ class PreviousEmployerIncomeSerializer(serializers.ModelSerializer):
     class Meta:
         model = PreviousEmployerIncome
         fields = "__all__"
+
+
+from .models import NPSSubscription, NPSWalletLedger, NPSWithdrawalRequest
+
+class NPSSubscriptionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = NPSSubscription
+        fields = "__all__"
+
+    def validate_employee_percent(self, value):
+        if value < 0 or value > 10:
+            raise serializers.ValidationError("Employee NPS contribution must be between 0% and 10%.")
+        return value
+
+    def validate_employer_percent(self, value):
+        if value < 0 or value > 14:
+            raise serializers.ValidationError("Employer NPS contribution cannot exceed 14% of Basic.")
+        return value
+
+
+class NPSWalletLedgerSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = NPSWalletLedger
+        fields = "__all__"
+
+
+class NPSWithdrawalRequestSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = NPSWithdrawalRequest
+        fields = "__all__"

@@ -7,7 +7,10 @@ from .views import (
     CTCImportHistoryViewSet, ImportCTCTemplateView, ImportCTCAPIView,
     WalletPolicyViewSet, EmployeeWalletViewSet,
     DisciplinaryInfractionCategoryViewSet, EmployeeDisciplinaryMemoViewSet,
-    PreviousEmployerIncomeViewSet
+    PreviousEmployerIncomeViewSet,
+    NPSSubscriptionViewSet,
+    NPSWalletLedgerViewSet,
+    NPSWithdrawalRequestViewSet,
 )
 
 router = DefaultRouter()
@@ -25,6 +28,9 @@ router.register(r'wallets', EmployeeWalletViewSet, basename='employee-wallet')
 router.register(r'disciplinary-categories', DisciplinaryInfractionCategoryViewSet, basename='disciplinary-category')
 router.register(r'disciplinary-memos', EmployeeDisciplinaryMemoViewSet, basename='disciplinary-memo')
 router.register(r'previous-employer-income', PreviousEmployerIncomeViewSet, basename='previous-employer-income')
+router.register(r'nps-subscriptions', NPSSubscriptionViewSet, basename='nps-subscription')
+router.register(r'nps-ledger', NPSWalletLedgerViewSet, basename='nps-ledger')
+router.register(r'nps-withdrawals', NPSWithdrawalRequestViewSet, basename='nps-withdrawal')
 
 urlpatterns = [
     path('import-ctc/upload/', ImportCTCAPIView.as_view(), name='import-ctc-upload'),

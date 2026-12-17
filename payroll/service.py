@@ -670,10 +670,39 @@ class PayrollService:
                         except Exception:
                             pass
 
+                        taxable_monthly_gross = total_gross
+                        try:
+                            from payroll.models import NPSSubscription
+                            nps_sub = NPSSubscription.objects.filter(
+                                employee_id=employee.id, is_opted_in=True
+                            ).first()
+                            if nps_sub:
+                                monthly_basic = (Decimal(str(employee.ctc or 0)) / Decimal("12.0")) * Decimal("0.60")
+                                er_nps_mo = (
+                                    (monthly_basic * Decimal(str(nps_sub.employer_percent or 0)) / Decimal("100.0"))
+                                    if nps_sub.employer_nps_enabled
+                                    else Decimal("0.00")
+                                )
+                                emp_nps_mo = (
+                                    (monthly_basic * Decimal(str(nps_sub.employee_percent or 0)) / Decimal("100.0"))
+                                    if nps_sub.employee_nps_enabled
+                                    else Decimal("0.00")
+                                )
+                                er_exempt_yr = min(er_nps_mo * Decimal("12.0"), monthly_basic * Decimal("12.0") * Decimal("0.14"))
+                                regime = str(getattr(employee, "tax_regime", "New") or "New").lower()
+                                if "old" in regime:
+                                    emp_exempt_yr = min(emp_nps_mo * Decimal("12.0"), Decimal("200000.00"))
+                                    annual_nps_exempt = emp_exempt_yr + er_exempt_yr
+                                else:
+                                    annual_nps_exempt = er_exempt_yr
+                                taxable_monthly_gross = max(Decimal("0.00"), total_gross - (annual_nps_exempt / Decimal("12.0")))
+                        except Exception:
+                            pass
+
                         val = calculate_tds(
                             ytd_gross,
                             ytd_tax_paid,
-                            total_gross,
+                            taxable_monthly_gross,
                             remaining_months,
                             regime=emp_regime,
                             gender=context.get("gender", "Male"),
@@ -809,6 +838,63 @@ class PayrollService:
                 line_items.append({"rule": virtual_tds_rule, "amount": tds_val})
                 context[rule_name] = tds_val
                 context["tds"] = tds_val
+
+        # ==========================================
+        # NPS (NATIONAL PENSION SYSTEM) INJECTION
+        # ==========================================
+        try:
+            from payroll.models import NPSSubscription
+
+            nps_sub = NPSSubscription.objects.filter(
+                employee_id=employee.id, is_opted_in=True
+            ).first()
+            if nps_sub:
+                monthly_basic = context.get("basic") or (
+                    (Decimal(str(employee.ctc or 0)) / Decimal("12.0")) * Decimal("0.60")
+                )
+                emp_nps_mo = (
+                    (
+                        monthly_basic
+                        * Decimal(str(nps_sub.employee_percent or 0))
+                        / Decimal("100.0")
+                    ).quantize(Decimal("0.01"), rounding=decimal.ROUND_HALF_UP)
+                    if nps_sub.employee_nps_enabled
+                    else Decimal("0.00")
+                )
+                er_nps_mo = (
+                    (
+                        monthly_basic
+                        * Decimal(str(nps_sub.employer_percent or 0))
+                        / Decimal("100.0")
+                    ).quantize(Decimal("0.01"), rounding=decimal.ROUND_HALF_UP)
+                    if nps_sub.employer_nps_enabled
+                    else Decimal("0.00")
+                )
+                if emp_nps_mo > Decimal("0.00"):
+                    total_deductions += emp_nps_mo
+                    virtual_nps_rule, _ = ComponentRule.objects.get_or_create(
+                        name="NPS (Employee Contribution)",
+                        defaults={
+                            "type": "Deduction",
+                            "formula": "0",
+                            "is_statutory": True,
+                            "effective_from": timezone.now().date(),
+                        },
+                    )
+                    line_items.append({"rule": virtual_nps_rule, "amount": emp_nps_mo})
+                if er_nps_mo > Decimal("0.00"):
+                    virtual_er_nps_rule, _ = ComponentRule.objects.get_or_create(
+                        name="NPS (Employer Contribution)",
+                        defaults={
+                            "type": "Employer Contribution",
+                            "formula": "0",
+                            "is_statutory": True,
+                            "effective_from": timezone.now().date(),
+                        },
+                    )
+                    line_items.append({"rule": virtual_er_nps_rule, "amount": er_nps_mo})
+        except Exception:
+            pass
 
         # ==========================================
         # RETRO ARREARS INJECTION
@@ -1741,6 +1827,60 @@ class PayrollService:
                         PayrollException.objects.filter(
                             run=run, employee_id__in=successful_emp_ids
                         ).update(resolved=True)
+
+                        # Credit NPS Wallet Ledger for opted-in employees
+                        try:
+                            from payroll.models import NPSSubscription, NPSWalletLedger
+
+                            nps_subs = {
+                                sub.employee_id: sub
+                                for sub in NPSSubscription.objects.filter(
+                                    employee_id__in=successful_emp_ids, is_opted_in=True
+                                )
+                            }
+                            for slip in slips_to_create:
+                                sub = nps_subs.get(slip.employee_id)
+                                if not sub:
+                                    continue
+                                emp_obj = slip.employee
+                                monthly_basic = (
+                                    Decimal(str(emp_obj.ctc or 0)) / Decimal("12.0")
+                                ) * Decimal("0.60")
+                                emp_c = (
+                                    (
+                                        monthly_basic
+                                        * Decimal(str(sub.employee_percent or 0))
+                                        / Decimal("100.0")
+                                    ).quantize(Decimal("0.01"), rounding=decimal.ROUND_HALF_UP)
+                                    if sub.employee_nps_enabled
+                                    else Decimal("0.00")
+                                )
+                                er_c = (
+                                    (
+                                        monthly_basic
+                                        * Decimal(str(sub.employer_percent or 0))
+                                        / Decimal("100.0")
+                                    ).quantize(Decimal("0.01"), rounding=decimal.ROUND_HALF_UP)
+                                    if sub.employer_nps_enabled
+                                    else Decimal("0.00")
+                                )
+                                total_c = emp_c + er_c
+                                if total_c > Decimal("0.00"):
+                                    NPSWalletLedger.objects.update_or_create(
+                                        employee=emp_obj,
+                                        period=run.period,
+                                        transaction_type="CREDIT",
+                                        defaults={
+                                            "basic_salary": monthly_basic.quantize(
+                                                Decimal("0.01"), rounding=decimal.ROUND_HALF_UP
+                                            ),
+                                            "employee_contribution": emp_c,
+                                            "employer_contribution": er_c,
+                                            "total_credited": total_c,
+                                        },
+                                    )
+                        except Exception:
+                            pass
 
                     has_exceptions = PayrollException.objects.filter(
                         run=run, resolved=False

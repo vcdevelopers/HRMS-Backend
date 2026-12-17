@@ -4324,3 +4324,49 @@ class PreviousEmployerIncomeViewSet(viewsets.ModelViewSet):
         if emp_id:
             qs = qs.filter(employee_id=emp_id)
         return qs
+
+
+from .models import NPSSubscription, NPSWalletLedger, NPSWithdrawalRequest
+from .serializers import (
+    NPSSubscriptionSerializer,
+    NPSWalletLedgerSerializer,
+    NPSWithdrawalRequestSerializer,
+)
+
+class NPSSubscriptionViewSet(viewsets.ModelViewSet):
+    queryset = NPSSubscription.objects.all()
+    serializer_class = NPSSubscriptionSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        emp_id = self.request.query_params.get("employee")
+        if emp_id:
+            qs = qs.filter(employee_id=emp_id)
+        return qs
+
+
+class NPSWalletLedgerViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = NPSWalletLedger.objects.all()
+    serializer_class = NPSWalletLedgerSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        emp_id = self.request.query_params.get("employee")
+        if emp_id:
+            qs = qs.filter(employee_id=emp_id)
+        return qs
+
+
+class NPSWithdrawalRequestViewSet(viewsets.ModelViewSet):
+    queryset = NPSWithdrawalRequest.objects.all()
+    serializer_class = NPSWithdrawalRequestSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        emp_id = self.request.query_params.get("employee")
+        if emp_id:
+            qs = qs.filter(employee_id=emp_id)
+        return qs
