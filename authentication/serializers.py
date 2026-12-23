@@ -26,7 +26,16 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         ).strip()
 
         if not identifier:
-            raise serializers.ValidationError({"username": "Username, email, or phone number is required."})
+            raise serializers.ValidationError({"username": "Username, email, phone, or employee code is required."})
+
+        # Allow login with Employee Code (e.g. EMP-1010)
+        try:
+            from employees.models import Employee
+            emp_by_code = Employee.objects.select_related("user").filter(code__iexact=identifier).first()
+            if emp_by_code and emp_by_code.user:
+                identifier = emp_by_code.user.username
+        except Exception:
+            pass
 
         attrs['username'] = identifier
         data = super().validate(attrs)
@@ -238,13 +247,8 @@ class UserProfileSerializer(serializers.ModelSerializer):
         if obj.is_superuser:
             return "super_admin"
 
-        from organisation.models import Site
-
-        if Site.objects.filter(contact_email=obj.email).exists():
-            return "site_admin"
-
         emp = self._get_employee(obj)
-        if emp:
+        if emp and (emp.dynamic_role_id or emp.role):
             # Self-healing: if an employee was previously assigned 'super_admin' role in the DB, heal it
             if emp.role == "super_admin":
                 emp.role = "employee"
@@ -252,6 +256,12 @@ class UserProfileSerializer(serializers.ModelSerializer):
                     emp.save(update_fields=["role"])
                 except Exception:
                     pass
+            return emp.role
+
+        from organisation.models import Site
+
+        if Site.objects.filter(contact_email=obj.email).exists():
+            return "site_admin"
 
             if emp.dynamic_role:
                 perms_dash = (emp.dynamic_role.permissions or {}).get("dashboard_type")
@@ -269,13 +279,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
     def _get_user_site(self, obj):
         from organisation.models import Site
 
-        # First priority: Main site (parent_site is None, is_sub_site is False) matching contact email
-        site = Site.objects.filter(
-            contact_email=obj.email, is_sub_site=False, parent_site__isnull=True
-        ).first()
-        if site:
-            return site
-        # Second priority: Match via employee profile
+        # First priority: Match via employee profile's assigned site
         emp = self._get_employee(obj)
         if emp and emp.site_id:
             if not emp.site.is_sub_site:
@@ -283,6 +287,12 @@ class UserProfileSerializer(serializers.ModelSerializer):
             if emp.site.parent_site:
                 return emp.site.parent_site
             return emp.site
+        # Second priority: Main site (parent_site is None, is_sub_site is False) matching contact email
+        site = Site.objects.filter(
+            contact_email=obj.email, is_sub_site=False, parent_site__isnull=True
+        ).first()
+        if site:
+            return site
         if emp and emp.enrolled_sites.exists():
             enrolled_main = emp.enrolled_sites.filter(
                 is_sub_site=False, parent_site__isnull=True
@@ -448,10 +458,6 @@ class UserProfileSerializer(serializers.ModelSerializer):
     def get_role_name(self, obj):
         if obj.is_superuser:
             return "Super Admin"
-        from organisation.models import Site
-
-        if Site.objects.filter(contact_email=obj.email).exists():
-            return "Site Admin"
         emp = self._get_employee(obj)
         if emp and emp.dynamic_role and emp.dynamic_role.name:
             return emp.dynamic_role.name
@@ -459,6 +465,10 @@ class UserProfileSerializer(serializers.ModelSerializer):
             from employees.models import ROLE_CHOICES
 
             return dict(ROLE_CHOICES).get(emp.role, emp.role.replace("_", " ").title())
+        from organisation.models import Site
+
+        if Site.objects.filter(contact_email=obj.email).exists():
+            return "Site Admin"
         return "Employee"
 
     def get_dashboard_type(self, obj):

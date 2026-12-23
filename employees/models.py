@@ -112,13 +112,7 @@ class Employee(models.Model):
     profile_unlock_reason = models.TextField(null=True, blank=True)
     
     class Meta:
-        constraints = [
-            models.UniqueConstraint(
-                fields=['email'],
-                condition=models.Q(email__isnull=False) & ~models.Q(email=''),
-                name='unique_employee_non_empty_email'
-            )
-        ]
+        constraints = []
 
     def __str__(self):
         return f"{self.first_name} {self.last_name} ({self.code})"

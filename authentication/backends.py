@@ -24,11 +24,18 @@ class PhoneOrEmailBackend(ModelBackend):
 
         user = None
 
+        # 0. Prioritize exact Employee Code match so duplicate-email employees log into their own profile
+        from employees.models import Employee
+        emp_by_code = Employee.objects.filter(code__iexact=clean_identifier).select_related('user').first()
+        if emp_by_code and emp_by_code.user:
+            user = emp_by_code.user
+
         # 1. Try finding user directly by username or email
-        user = User.objects.filter(
-            Q(username__iexact=clean_identifier) | 
-            Q(email__iexact=clean_identifier)
-        ).first()
+        if not user:
+            user = User.objects.filter(
+                Q(username__iexact=clean_identifier) | 
+                Q(email__iexact=clean_identifier)
+            ).first()
 
         # 2. If not found, search via Employee profile
         if not user:

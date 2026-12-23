@@ -63,6 +63,7 @@ class Site(models.Model):
     gupshup_password_template = models.CharField(max_length=255, blank=True, null=True, help_text="Gupshup Template Name/ID for Password notifications")
     is_saturday_working = models.BooleanField(default=False)
     is_sunday_working = models.BooleanField(default=False, help_text="Allow shift assignment and attendance on Sundays for this site")
+    enable_duplicate_email = models.BooleanField(default=False, help_text="Allow employees in this site to share an email address with employees in other sites")
     split_shift_incomplete_policy = models.CharField(
         max_length=20,
         default='Half Day',

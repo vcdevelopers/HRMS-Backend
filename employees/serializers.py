@@ -100,6 +100,17 @@ class EmployeeSerializer(serializers.ModelSerializer):
         if not self.instance:
             if not email and not phone:
                 raise serializers.ValidationError({"non_field_errors": ["Either an Email or a Phone number is required to register an employee."]})
+
+        if email and str(email).strip():
+            clean_email = str(email).strip().lower()
+            site = attrs.get('site') or (self.instance.site if self.instance else None)
+            allow_dup = bool(site and getattr(site, 'enable_duplicate_email', False))
+            if not allow_dup:
+                qs = Employee.objects.filter(email__iexact=clean_email)
+                if self.instance and self.instance.pk:
+                    qs = qs.exclude(pk=self.instance.pk)
+                if qs.exists():
+                    raise serializers.ValidationError({"email": "An employee with this email already exists."})
         return attrs
         
     def get_salary_structure_name(self, obj):

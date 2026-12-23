@@ -178,7 +178,13 @@ class EmployeeViewSet(DataIsolationMixin, viewsets.ModelViewSet):
 
             # 1. Names
             first_name = _get_val(
-                row, "first_name", "firstName", "First Name", "First Name*"
+                row,
+                "first_name",
+                "firstName",
+                "First Name",
+                "First Name*",
+                "\ufeffFirst Name",
+                "\ufeffFirst Name*",
             )
             last_name = _get_val(
                 row, "last_name", "lastName", "Last Name", "Last Name*"
@@ -264,7 +270,20 @@ class EmployeeViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                         )
                     else:
                         seen_emails.add(email_lower)
-                        if (
+                        row_site_val = _get_val(row, "site", "site_id", "siteId", "site_name", "Site", "Site*", "Site Name")
+                        row_site = None
+                        if row_site_val and row_site_val.lower() != "none":
+                            if row_site_val.isdigit():
+                                row_site = site_qs.filter(id=int(row_site_val)).first()
+                            if not row_site:
+                                row_site = (
+                                    site_qs.filter(name__iexact=row_site_val).first()
+                                    or site_qs.filter(site_code__iexact=row_site_val).first()
+                                )
+                        else:
+                            row_site = default_site
+                        allow_dup_email = bool(row_site and getattr(row_site, "enable_duplicate_email", False))
+                        if not allow_dup_email and (
                             User.objects.filter(email__iexact=email).exists()
                             or Employee.objects.filter(email__iexact=email).exists()
                         ):
@@ -473,33 +492,46 @@ class EmployeeViewSet(DataIsolationMixin, viewsets.ModelViewSet):
             else:
                 branch = default_branch
 
-            site_val = _get_val(row, "site", "site_id", "siteId", "site_name", "Site")
+            site_val = _get_val(row, "site", "site_id", "siteId", "site_name", "Site", "Site*", "Site Name")
             site = None
+            enrolled_sites_list = []
             if site_val and site_val.lower() != "none":
-                if site_val.isdigit():
-                    site = site_qs.filter(id=int(site_val)).first()
-                if not site:
-                    site = (
-                        site_qs.filter(name__iexact=site_val).first()
-                        or site_qs.filter(site_code__iexact=site_val).first()
-                    )
-                if not site:
-                    row_errors.append(
-                        {
-                            "field": "site",
-                            "message": f"Site '{site_val}' does not exist.",
-                        }
-                    )
+                for s_part in [p.strip() for p in str(site_val).split(",") if p.strip()]:
+                    matched_s = None
+                    if s_part.isdigit():
+                        matched_s = site_qs.filter(id=int(s_part)).first()
+                    if not matched_s:
+                        matched_s = (
+                            site_qs.filter(name__iexact=s_part).first()
+                            or site_qs.filter(site_code__iexact=s_part).first()
+                        )
+                    if matched_s:
+                        enrolled_sites_list.append(matched_s)
+                        if not site:
+                            site = matched_s
+                    else:
+                        row_errors.append(
+                            {
+                                "field": "site",
+                                "message": f"Site '{s_part}' does not exist.",
+                            }
+                        )
             else:
                 site = default_site
+                if site:
+                    enrolled_sites_list.append(site)
 
             # 10. Reporting Manager
             mgr_val = _get_val(
                 row,
                 "manager",
+                "manager_id",
+                "managerId",
                 "reporting_manager",
                 "reportingManager",
                 "Reporting Manager",
+                "Reporting Manager (Employee ID)",
+                "Reporting Manager Employee ID",
                 "Reporting Manager (Code or Email)",
             )
             manager = None
@@ -830,7 +862,9 @@ class EmployeeViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                     )
 
                     # Auto-enroll in site for attendance kiosk/GPS if assigned
-                    if site:
+                    if data.get("enrolled_sites"):
+                        emp.enrolled_sites.add(*data["enrolled_sites"])
+                    elif site:
                         emp.enrolled_sites.add(site)
 
                     # Initialize default leave balances for current calendar year
@@ -1162,13 +1196,18 @@ class EmployeeViewSet(DataIsolationMixin, viewsets.ModelViewSet):
         # Determine username and account identifier (Phone-first for blue-collar or Email)
         if email:
             username = email.strip()
+            site_obj = validated_data.get("site")
+            allow_dup_email = bool(site_obj and getattr(site_obj, "enable_duplicate_email", False))
             if (
                 User.objects.filter(username=username).exists()
                 or User.objects.filter(email=username).exists()
             ):
-                raise exceptions.ValidationError(
-                    {"email": "A user with this email already exists."}
-                )
+                if allow_dup_email:
+                    username = validated_data.get("code") or f"{username}_{site_obj.id}"
+                else:
+                    raise exceptions.ValidationError(
+                        {"email": "A user with this email already exists."}
+                    )
         elif phone:
             clean_phone = "".join(c for c in phone if c.isdigit() or c == "+")
             username = clean_phone or validated_data.get("code")
