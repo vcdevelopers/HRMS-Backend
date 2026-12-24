@@ -1211,10 +1211,15 @@ class EmployeeViewSet(DataIsolationMixin, viewsets.ModelViewSet):
         elif phone:
             clean_phone = "".join(c for c in phone if c.isdigit() or c == "+")
             username = clean_phone or validated_data.get("code")
+            site_obj = validated_data.get("site")
+            allow_dup_phone = bool(site_obj and getattr(site_obj, "enable_duplicate_email", False))
             if User.objects.filter(username=username).exists():
-                raise exceptions.ValidationError(
-                    {"phone": "A user account with this phone number already exists."}
-                )
+                if allow_dup_phone:
+                    username = validated_data.get("code") or f"{username}_{site_obj.id}"
+                else:
+                    raise exceptions.ValidationError(
+                        {"phone": "A user account with this phone number already exists."}
+                    )
         else:
             raise exceptions.ValidationError(
                 {
