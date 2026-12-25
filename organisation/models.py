@@ -64,6 +64,7 @@ class Site(models.Model):
     is_saturday_working = models.BooleanField(default=False)
     is_sunday_working = models.BooleanField(default=False, help_text="Allow shift assignment and attendance on Sundays for this site")
     enable_duplicate_email = models.BooleanField(default=False, help_text="Allow employees in this site to share an email address with employees in other sites")
+    enable_late_leave_penalty = models.BooleanField(default=False, help_text="Enable automatic disciplinary penalty memo for late leave applications on this site")
     split_shift_incomplete_policy = models.CharField(
         max_length=20,
         default='Half Day',
@@ -142,6 +143,7 @@ class AttendancePolicy(models.Model):
         help_text="Attendance status when employee completes 1st part of split shift but misses 2nd part"
     )
     wfh_employees = models.ManyToManyField('employees.Employee', related_name='wfh_policies', blank=True, help_text="Employees granted Work From Home privileges to bypass geofence.")
+    max_regularizations_per_month = models.IntegerField(default=0, help_text="Max regularization requests allowed per employee per month (0 = unlimited)")
 
     def __str__(self):
         if self.employee:

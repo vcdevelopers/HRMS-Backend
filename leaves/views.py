@@ -186,10 +186,25 @@ class LeaveBalanceViewSet(DataIsolationMixin, viewsets.ReadOnlyModelViewSet):
 
         user = self.request.user
 
+        def _resolve_full_day_hours(employee):
+            from organisation.models import AttendancePolicy
+            pol = (
+                AttendancePolicy.objects.filter(employee=employee).first()
+                or (AttendancePolicy.objects.filter(site=employee.site).first() if employee.site_id else None)
+                or (AttendancePolicy.objects.filter(entity=employee.entity).first() if employee.entity_id else None)
+                or (AttendancePolicy.objects.filter(organization=employee.organization).first() if employee.organization_id else None)
+            )
+            return Decimal(str(pol.full_day_hours if pol and pol.full_day_hours else "8.00"))
+
         def calculate_earned_al(employee, year):
             earned = Decimal("0.00")
             current_month = date.today().month
             current_year = date.today().year
+            leave_config = LeavePolicyConfiguration.get_settings()
+            accrual_rate = Decimal(str(leave_config.monthly_al_accrual_rate or "1.00"))
+            min_present = int(leave_config.min_present_days_for_al or 0)
+            req_full_shift = bool(leave_config.require_full_shift_for_al)
+            full_day_hrs = _resolve_full_day_hours(employee)
 
             eval_months = 12 if year != current_year else current_month
 
@@ -201,30 +216,41 @@ class LeaveBalanceViewSet(DataIsolationMixin, viewsets.ReadOnlyModelViewSet):
                 if employee.doj and employee.doj > end_date:
                     continue
 
-                # Check for approved leaves (holiday taken)
-                leaves_taken = LeaveRequest.objects.filter(
-                    employee=employee,
-                    status="Approved",
-                    start_date__lte=end_date,
-                    end_date__gte=start_date,
-                ).exists()
-
-                if leaves_taken:
-                    continue
-
-                # Check for intentional absences if required
-                leave_config = LeavePolicyConfiguration.get_settings()
                 if leave_config.require_full_attendance_for_al:
+                    leaves_taken = LeaveRequest.objects.filter(
+                        employee=employee,
+                        status="Approved",
+                        start_date__lte=end_date,
+                        end_date__gte=start_date,
+                    ).exists()
+                    if leaves_taken:
+                        continue
+
                     intentional_absences = DailyAttendance.objects.filter(
                         employee=employee,
                         attendance_date__range=[start_date, end_date],
                         attendance_status="Absent",
                     ).exists()
-
                     if intentional_absences:
                         continue
 
-                earned += Decimal("1.00")
+                if min_present > 0:
+                    att_qs = DailyAttendance.objects.filter(
+                        employee=employee,
+                        attendance_date__range=[start_date, end_date],
+                        attendance_status__in=["Present", "Late"],
+                    )
+                    if req_full_shift:
+                        qualifying_days = sum(
+                            1 for a in att_qs
+                            if Decimal(str(a.total_work_hours or 0)) >= full_day_hrs
+                        )
+                    else:
+                        qualifying_days = att_qs.count()
+                    if qualifying_days < min_present:
+                        continue
+
+                earned += accrual_rate
 
             return earned
 
@@ -454,7 +480,15 @@ class LeaveRequestViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                     remaining_days=entitlement,
                 )
 
+            config = LeavePolicyConfiguration.get_settings()
             is_unpaid = leave_type.annual_entitlement == 0
+            if leave_type.code == "AL" and config.min_al_balance_to_claim > Decimal("0.00"):
+                if balance.remaining_days < config.min_al_balance_to_claim:
+                    raise ValidationError(
+                        {
+                            "detail": f"Minimum {config.min_al_balance_to_claim} AL balance required to claim AL. Current remaining balance: {balance.remaining_days}."
+                        }
+                    )
             if not is_unpaid and balance.remaining_days < total_days:
                 raise ValidationError(
                     {
@@ -462,7 +496,6 @@ class LeaveRequestViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                     }
                 )
 
-            config = LeavePolicyConfiguration.get_settings()
             salary_deduction_days = Decimal("0.0")
 
             if (
@@ -476,7 +509,7 @@ class LeaveRequestViewSet(DataIsolationMixin, viewsets.ModelViewSet):
             entity = getattr(employee, "entity", None)
             organization = getattr(employee, "organization", None)
             site = getattr(employee, "site", None)
-            serializer.save(
+            leave_req = serializer.save(
                 employee=employee,
                 entity=entity,
                 organization=organization,
@@ -485,6 +518,76 @@ class LeaveRequestViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                 salary_deduction_days=salary_deduction_days,
                 status="Pending",
             )
+
+            # Automatic Late Leave Notice Penalty Check (site-configurable, dynamic shift start time)
+            site_penalty_on = bool(site and getattr(site, "enable_late_leave_penalty", False))
+            applicable_codes = [
+                c.strip().upper()
+                for c in (config.late_leave_applicable_codes or "AL,LOP").split(",")
+                if c.strip()
+            ]
+            if (
+                site_penalty_on
+                and config.late_leave_notice_enabled
+                and leave_type.code.upper() in applicable_codes
+                and Decimal(str(config.late_leave_penalty_amount or 0)) > Decimal("0.00")
+            ):
+                from datetime import datetime
+                from django.utils import timezone
+                from attendance.models import ShiftAssignment, ShiftDefinition
+                from payroll.models import EmployeeDisciplinaryMemo
+                from employees.models import Notification
+
+                shift_assign = (
+                    ShiftAssignment.objects.filter(employee=employee, date=start_date)
+                    .select_related("shift")
+                    .first()
+                )
+                if not shift_assign:
+                    shift_assign = (
+                        ShiftAssignment.objects.filter(employee=employee)
+                        .select_related("shift")
+                        .order_by("-date")
+                        .first()
+                    )
+                shift_obj = shift_assign.shift if shift_assign else (
+                    ShiftDefinition.objects.filter(site=site, is_active=True).order_by("id").first()
+                    if site
+                    else None
+                )
+                if shift_obj and shift_obj.start_time:
+                    naive_dt = datetime.combine(start_date, shift_obj.start_time)
+                    shift_start_dt = timezone.make_aware(naive_dt, timezone.get_current_timezone())
+                    hours_before = (shift_start_dt - timezone.now()).total_seconds() / 3600.0
+                    if hours_before < float(config.late_leave_notice_hours or 0):
+                        penalty_amt = Decimal(str(config.late_leave_penalty_amount))
+                        memo = EmployeeDisciplinaryMemo.objects.create(
+                            employee=employee,
+                            is_custom_reason=True,
+                            infraction_reason=f"Late Leave Application ({leave_type.code} on {start_date})",
+                            description=(
+                                f"Leave applied {max(0, round(hours_before, 1))}h before shift start "
+                                f"({shift_obj.start_time.strftime('%H:%M')}); minimum advance notice required is "
+                                f"{config.late_leave_notice_hours}h."
+                            ),
+                            amount=penalty_amt,
+                            incident_date=start_date,
+                            status="PENDING",
+                            is_active=True,
+                            source_leave_request=leave_req,
+                        )
+                        Notification.objects.create(
+                            recipient=employee,
+                            title=f"Disciplinary Penalty: ₹{penalty_amt}",
+                            message=(
+                                f"An automatic penalty of ₹{penalty_amt} has been raised for applying "
+                                f"{leave_type.code} ({start_date}) without {config.late_leave_notice_hours}h advance notice. "
+                                f"You can request a waiver with a note & supporting document."
+                            ),
+                            notification_type="DISCIPLINARY_PENALTY",
+                            related_run_id=memo.id,
+                            related_employee_id=employee.id,
+                        )
 
     @action(detail=True, methods=["patch", "post"])
     def approve(self, request, pk=None):

@@ -204,6 +204,8 @@ class PayrollRun(models.Model):
     RUN_TYPE = (("Live", "Live"), ("Simulation", "Simulation"))
 
     period = models.CharField(max_length=7, help_text="YYYY-MM")
+    period_start = models.DateField(null=True, blank=True, help_text="Optional custom pay period start date")
+    period_end = models.DateField(null=True, blank=True, help_text="Optional custom pay period end date (max 31 days from start)")
     entity = models.ForeignKey(
         Entity, on_delete=models.CASCADE, related_name="payroll_runs"
     )
@@ -1070,6 +1072,36 @@ class EmployeeDisciplinaryMemo(models.Model):
         related_name="disciplinary_memos",
     )
     deducted_at = models.DateTimeField(null=True, blank=True)
+    source_leave_request = models.ForeignKey(
+        "leaves.LeaveRequest",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="disciplinary_memos",
+    )
+    WAIVER_STATUS_CHOICES = (
+        ("NONE", "No Appeal"),
+        ("REQUESTED", "Appeal Pending"),
+        ("APPROVED", "Appeal Approved (Waived)"),
+        ("REJECTED", "Appeal Rejected"),
+    )
+    waiver_status = models.CharField(
+        max_length=20, choices=WAIVER_STATUS_CHOICES, default="NONE"
+    )
+    waiver_reason = models.TextField(blank=True, null=True)
+    waiver_attachment = models.FileField(
+        upload_to="memos/waivers/", null=True, blank=True
+    )
+    waiver_requested_at = models.DateTimeField(null=True, blank=True)
+    waiver_reviewed_by = models.ForeignKey(
+        Employee,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_memo_waivers",
+    )
+    waiver_reviewed_at = models.DateTimeField(null=True, blank=True)
+    waiver_review_notes = models.TextField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

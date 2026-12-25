@@ -11,6 +11,14 @@ class LeavePolicyConfiguration(models.Model):
     is_saturday_working = models.BooleanField(default=False, help_text="Whether Saturday is considered a working day")
     is_sunday_working = models.BooleanField(default=False, help_text="Whether Sunday is considered a working day by default")
     require_full_attendance_for_al = models.BooleanField(default=True, help_text="If False, employees earn AL even if absent.")
+    min_present_days_for_al = models.IntegerField(default=20, help_text="Minimum qualifying full-shift present days in a month to earn Paid/Annual Leave")
+    require_full_shift_for_al = models.BooleanField(default=True, help_text="Require completing full shift hours (not Half Day) for a day to count toward AL qualification")
+    monthly_al_accrual_rate = models.DecimalField(max_digits=4, decimal_places=2, default=1.00, help_text="Annual/Paid leaves credited per qualifying month (e.g. 1.00, 1.25)")
+    min_al_balance_to_claim = models.DecimalField(max_digits=5, decimal_places=2, default=0.00, help_text="Minimum AL balance required before employee can claim AL")
+    late_leave_notice_enabled = models.BooleanField(default=False, help_text="Auto-create penalty memo if leave is applied within N hours of shift start")
+    late_leave_notice_hours = models.DecimalField(max_digits=5, decimal_places=2, default=12.00, help_text="Minimum advance notice hours required before leave shift start")
+    late_leave_penalty_amount = models.DecimalField(max_digits=10, decimal_places=2, default=750.00, help_text="Automatic disciplinary penalty amount (INR) for late leave requests")
+    late_leave_applicable_codes = models.CharField(max_length=100, default="AL,LOP", help_text="Comma-separated leave type codes subject to late-notice penalty")
 
     class Meta:
         verbose_name = "Leave Policy Configuration"

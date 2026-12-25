@@ -557,6 +557,8 @@ class EmployeeDisciplinaryMemoSerializer(serializers.ModelSerializer):
     issuer_name = serializers.SerializerMethodField()
     category_name = serializers.CharField(source="category.name", read_only=True)
     payroll_period = serializers.CharField(source="payroll_run.period", read_only=True)
+    manager_id = serializers.IntegerField(source="employee.manager_id", read_only=True)
+    waiver_reviewed_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = EmployeeDisciplinaryMemo
@@ -585,9 +587,24 @@ class EmployeeDisciplinaryMemoSerializer(serializers.ModelSerializer):
             "payroll_period",
             "payslip",
             "deducted_at",
+            "source_leave_request",
+            "manager_id",
+            "waiver_status",
+            "waiver_reason",
+            "waiver_attachment",
+            "waiver_requested_at",
+            "waiver_reviewed_by",
+            "waiver_reviewed_by_name",
+            "waiver_reviewed_at",
+            "waiver_review_notes",
             "created_at",
             "updated_at",
         ]
+
+    def get_waiver_reviewed_by_name(self, obj):
+        if obj.waiver_reviewed_by:
+            return f"{obj.waiver_reviewed_by.first_name} {obj.waiver_reviewed_by.last_name}".strip()
+        return None
 
     def get_employee_name(self, obj):
         emp = obj.employee

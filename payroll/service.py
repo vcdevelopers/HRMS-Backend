@@ -116,7 +116,7 @@ class LockService:
 class PayrollService:
     @staticmethod
     def _precompute_payroll_data(run):
-        from datetime import datetime
+        from datetime import datetime, timedelta
         import calendar
         from attendance.models import DailyAttendance
         from leaves.models import LeaveRequest, Holiday
@@ -124,19 +124,39 @@ class PayrollService:
 
         try:
             year, month = map(int, run.period.split("-"))
-            start_date = datetime(year, month, 1).date()
-            last_day = calendar.monthrange(year, month)[1]
-            end_date = datetime(year, month, last_day).date()
+            custom_start = getattr(run, "period_start", None)
+            custom_end = getattr(run, "period_end", None)
+            if custom_start and custom_end:
+                if isinstance(custom_start, str):
+                    custom_start = datetime.strptime(custom_start, "%Y-%m-%d").date()
+                if isinstance(custom_end, str):
+                    custom_end = datetime.strptime(custom_end, "%Y-%m-%d").date()
+                start_date = custom_start
+                end_date = custom_end
+                year, month = start_date.year, start_date.month
+                span_days = (end_date - start_date).days
+                if span_days < 0 or span_days > 31:
+                    raise ValueError("Custom pay period cannot exceed 31 days.")
+                total_days = min(31, span_days + 1)
+                weekends = 0
+                cur = start_date
+                while cur <= end_date:
+                    if cur.weekday() >= 5:
+                        weekends += 1
+                    cur += timedelta(days=1)
+            else:
+                start_date = datetime(year, month, 1).date()
+                last_day = calendar.monthrange(year, month)[1]
+                end_date = datetime(year, month, last_day).date()
+                total_days = last_day
+                weekends = sum(
+                    1 for d in range(1, last_day + 1) if calendar.weekday(year, month, d) >= 5
+                )
+        except ValueError:
+            raise
         except Exception:
             return {}, 22
 
-        # 1. Total Days
-        total_days = last_day
-
-        # 2. Weekends & Holidays (Globally for the entity)
-        weekends = sum(
-            1 for d in range(1, last_day + 1) if calendar.weekday(year, month, d) >= 5
-        )
         holidays = Holiday.objects.filter(date__range=[start_date, end_date]).count()
         free_paid_days = weekends + holidays
 

@@ -1751,14 +1751,56 @@ class RegularizationViewSet(DataIsolationMixin, viewsets.ModelViewSet):
 
         return qs
     
+    def _check_monthly_regularization_cap(self, employee, target_date):
+        if not employee or not target_date:
+            return
+        from organisation.models import AttendancePolicy
+        from rest_framework.exceptions import ValidationError
+
+        policies = [
+            AttendancePolicy.objects.filter(employee=employee).first(),
+            AttendancePolicy.objects.filter(site=employee.site).first() if employee.site_id else None,
+            AttendancePolicy.objects.filter(entity=employee.entity).first() if employee.entity_id else None,
+            AttendancePolicy.objects.filter(organization=employee.organization).first() if employee.organization_id else None,
+            AttendancePolicy.objects.filter(
+                employee__isnull=True, site__isnull=True, entity__isnull=True, organization__isnull=True
+            ).first(),
+        ]
+        cap = 0
+        for p in policies:
+            if p and getattr(p, "max_regularizations_per_month", 0):
+                cap = int(p.max_regularizations_per_month)
+                break
+        if cap > 0:
+            existing_count = (
+                RegularizationRequest.objects.filter(
+                    employee=employee,
+                    attendance_date__year=target_date.year,
+                    attendance_date__month=target_date.month,
+                )
+                .exclude(status="Rejected")
+                .count()
+            )
+            if existing_count >= cap:
+                raise ValidationError(
+                    {
+                        "detail": f"Monthly regularization limit ({cap}) reached for {target_date.strftime('%B %Y')}."
+                    }
+                )
+
     def perform_create(self, serializer):
         try:
             employee = serializer.validated_data.get('employee')
             if not employee and hasattr(self.request.user, 'employee_profile'):
                 employee = self.request.user.employee_profile
                 serializer.validated_data['employee'] = employee
+            att_date = serializer.validated_data.get('attendance_date')
+            self._check_monthly_regularization_cap(employee, att_date)
             serializer.save(employee=employee)
         except Exception as e:
+            from rest_framework.exceptions import ValidationError
+            if isinstance(e, ValidationError):
+                raise e
             import traceback
             trace = traceback.format_exc()
             from rest_framework.exceptions import APIException
@@ -1878,6 +1920,9 @@ class RegularizationViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                         dt_in = timezone.make_aware(dt_in)
                     if timezone.is_naive(dt_out):
                         dt_out = timezone.make_aware(dt_out)
+
+                    if not RegularizationRequest.objects.filter(employee=emp, attendance_date=curr).exists():
+                        self._check_monthly_regularization_cap(emp, curr)
 
                     reg_obj, created = RegularizationRequest.objects.get_or_create(
                         employee=emp,

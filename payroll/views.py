@@ -3008,6 +3008,21 @@ class PayrollPreviewAPIView(APIView):
     def get(self, request):
         try:
             period = request.query_params.get("period")
+            period_start_str = request.query_params.get("period_start")
+            period_end_str = request.query_params.get("period_end")
+            custom_start = None
+            custom_end = None
+            if period_start_str and period_end_str:
+                from datetime import datetime
+                try:
+                    custom_start = datetime.strptime(period_start_str, "%Y-%m-%d").date()
+                    custom_end = datetime.strptime(period_end_str, "%Y-%m-%d").date()
+                except ValueError:
+                    return Response({"error": "Invalid period_start or period_end format (use YYYY-MM-DD)."}, status=400)
+                if custom_end < custom_start:
+                    return Response({"error": "End date must be on or after start date."}, status=400)
+                if (custom_end - custom_start).days > 31:
+                    return Response({"error": "Custom pay period cannot exceed 31 days (e.g., Oct 25 to Nov 25)."}, status=400)
             entity_param = request.query_params.get("entity")
             include_leaves_encashment_str = request.query_params.get(
                 "include_leaves_encashment", "false"
@@ -3052,6 +3067,7 @@ class PayrollPreviewAPIView(APIView):
                 ).first()
                 if (
                     not reset_attendance
+                    and not (custom_start and custom_end)
                     and existing_run
                     and existing_run.payslip_set.exists()
                 ):
@@ -3247,7 +3263,7 @@ class PayrollPreviewAPIView(APIView):
                     continue
 
                 # Create a mock run for precomputation
-                run = PayrollRun(period=period, entity=entity, status="Draft")
+                run = PayrollRun(period=period, entity=entity, status="Draft", period_start=custom_start, period_end=custom_end)
                 precomputed_data = PayrollService._precompute_payroll_data(run)
 
                 from authentication.permissions import isolate_queryset
@@ -4202,18 +4218,26 @@ class EmployeeDisciplinaryMemoViewSet(viewsets.ModelViewSet):
             is_act = active_filter.lower() in ("true", "1")
             qs = qs.filter(is_active=is_act)
 
-        # Scoped access isolation for dynamic roles
+        # Scoped access isolation for dynamic roles (zero hardcoded roles)
         user = self.request.user
-        if hasattr(user, "employee_profile") and user.employee_profile:
-            emp_prof = user.employee_profile
-            role = emp_prof.dynamic_role
-            if (
-                role
-                and role.access_scope == "Site"
-                and emp_prof.site_id
-                and not site_id
-            ):
-                qs = qs.filter(employee__site_id=emp_prof.site_id)
+        emp_prof = getattr(user, "employee_profile", None)
+        role = getattr(emp_prof, "dynamic_role", None) if emp_prof else None
+        has_all_data_scope = bool(
+            user.is_superuser or (role and role.access_scope == "Corporate")
+        )
+        if not has_all_data_scope and emp_prof:
+            from django.db.models import Q
+            if role and role.access_scope == "Site" and emp_prof.site_id:
+                qs = qs.filter(
+                    Q(employee__site_id=emp_prof.site_id)
+                    | Q(employee=emp_prof)
+                    | Q(employee__manager=emp_prof)
+                )
+            else:
+                qs = qs.filter(
+                    Q(employee=emp_prof)
+                    | Q(employee__manager=emp_prof, waiver_status__in=["REQUESTED", "APPROVED", "REJECTED"])
+                )
 
         return qs.order_by("-incident_date", "-created_at")
 
@@ -4267,12 +4291,128 @@ class EmployeeDisciplinaryMemoViewSet(viewsets.ModelViewSet):
         memo.save(update_fields=["status", "is_active", "updated_at"])
         return Response(EmployeeDisciplinaryMemoSerializer(memo).data)
 
+    @action(detail=True, methods=["post"], url_path="request-waiver")
+    def request_waiver(self, request, pk=None):
+        from django.utils import timezone
+        from employees.models import Notification
+
+        memo = self.get_object()
+        caller_emp = getattr(request.user, "employee_profile", None)
+        if not request.user.is_superuser and caller_emp != memo.employee:
+            return Response(
+                {"error": "You can only request a waiver for your own penalty memo."},
+                status=403,
+            )
+        if memo.status == "DEDUCTED":
+            return Response(
+                {"error": "Cannot request waiver for an already deducted penalty."},
+                status=400,
+            )
+        reason = (
+            request.data.get("waiver_reason")
+            or request.data.get("waiverReason")
+            or request.data.get("reason")
+            or ""
+        ).strip()
+        if not reason:
+            return Response(
+                {"error": "Please provide a reason/explanation for your waiver request."},
+                status=400,
+            )
+
+        attachment = (
+            request.FILES.get("waiver_attachment")
+            or request.FILES.get("waiverAttachment")
+            or request.FILES.get("attachment")
+        )
+        memo.waiver_status = "REQUESTED"
+        memo.waiver_reason = reason
+        if attachment:
+            memo.waiver_attachment = attachment
+        memo.waiver_requested_at = timezone.now()
+        memo.save()
+
+        # Notify employee's Reporting Manager
+        if memo.employee and memo.employee.manager:
+            emp_name = f"{memo.employee.first_name} {memo.employee.last_name}".strip()
+            Notification.objects.create(
+                recipient=memo.employee.manager,
+                title=f"Penalty Waiver Appeal: {emp_name}",
+                message=(
+                    f"{emp_name} ({memo.employee.code}) submitted a waiver request for a ₹{memo.amount} "
+                    f"penalty ({memo.infraction_reason}). Reason: {reason}"
+                ),
+                notification_type="MEMO_WAIVER_REQUEST",
+                related_run_id=memo.id,
+                related_employee_id=memo.employee.id,
+            )
+
+        return Response(EmployeeDisciplinaryMemoSerializer(memo).data)
+
+    @action(detail=True, methods=["post"], url_path="review-waiver")
+    def review_waiver(self, request, pk=None):
+        from django.utils import timezone
+        from employees.models import Notification
+
+        memo = self.get_object()
+        caller_emp = getattr(request.user, "employee_profile", None)
+        caller_role = getattr(caller_emp, "dynamic_role", None) if caller_emp else None
+        has_all_data_scope = bool(
+            request.user.is_superuser
+            or (caller_role and caller_role.access_scope == "Corporate")
+        )
+        is_reporting_mgr = bool(
+            caller_emp and memo.employee and memo.employee.manager_id == caller_emp.id
+        )
+        if not (has_all_data_scope or is_reporting_mgr):
+            return Response(
+                {"error": "Only the Reporting Manager or Corporate-scope admin can review waiver appeals."},
+                status=403,
+            )
+
+        action_val = (request.data.get("action") or "").strip().lower()
+        notes = (
+            request.data.get("notes")
+            or request.data.get("waiver_review_notes")
+            or request.data.get("waiverReviewNotes")
+            or ""
+        ).strip()
+        if action_val not in ("approve", "reject"):
+            return Response({"error": "action must be 'approve' or 'reject'."}, status=400)
+
+        memo.waiver_reviewed_by = caller_emp
+        memo.waiver_reviewed_at = timezone.now()
+        memo.waiver_review_notes = notes
+
+        if action_val == "approve":
+            memo.waiver_status = "APPROVED"
+            memo.status = "WAIVED"
+            memo.is_active = False
+            notif_title = f"Penalty Waiver Approved (₹{memo.amount})"
+            notif_msg = f"Your ₹{memo.amount} penalty waiver request has been approved and will not be deducted from your salary slip."
+        else:
+            memo.waiver_status = "REJECTED"
+            memo.status = "PENDING"
+            memo.is_active = True
+            notif_title = f"Penalty Waiver Rejected (₹{memo.amount})"
+            notif_msg = f"Your ₹{memo.amount} penalty waiver request was rejected. The amount will be deducted from this month's salary slip."
+
+        memo.save()
+        if memo.employee:
+            Notification.objects.create(
+                recipient=memo.employee,
+                title=notif_title,
+                message=notif_msg,
+                notification_type="DISCIPLINARY_PENALTY",
+                related_run_id=memo.id,
+                related_employee_id=memo.employee.id,
+            )
+
+        return Response(EmployeeDisciplinaryMemoSerializer(memo).data)
+
     @action(detail=False, methods=["get"], url_path="summary")
     def summary(self, request):
-        site_id = request.query_params.get("site")
-        qs = EmployeeDisciplinaryMemo.objects.all()
-        if site_id and site_id != "all" and str(site_id).isdigit():
-            qs = qs.filter(employee__site_id=int(site_id))
+        qs = self.get_queryset()
 
         from django.db.models import Sum
         from decimal import Decimal

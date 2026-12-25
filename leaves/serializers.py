@@ -8,7 +8,10 @@ class LeavePolicyConfigurationSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'tenured_years_threshold', 'tenured_annual_leaves', 
             'standard_annual_leaves', 'max_consecutive_leaves', 
-            'exception_month', 'is_saturday_working', 'is_sunday_working', 'require_full_attendance_for_al'
+            'exception_month', 'is_saturday_working', 'is_sunday_working', 'require_full_attendance_for_al',
+            'min_present_days_for_al', 'require_full_shift_for_al', 'monthly_al_accrual_rate',
+            'min_al_balance_to_claim', 'late_leave_notice_enabled', 'late_leave_notice_hours',
+            'late_leave_penalty_amount', 'late_leave_applicable_codes',
         ]
 
 class LeaveTypeSerializer(serializers.ModelSerializer):
