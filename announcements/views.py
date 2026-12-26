@@ -1,3 +1,4 @@
+import os
 import threading
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
@@ -5,7 +6,9 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from djangorestframework_camel_case.parser import CamelCaseMultiPartParser, CamelCaseFormParser, CamelCaseJSONParser
 from django.db.models import Q
-from django.core.mail import send_mail
+from django.core.mail import EmailMultiAlternatives
+from django.utils.html import escape
+from pathlib import Path
 from django.conf import settings
 from .models import Announcement, AnnouncementReceipt
 from .serializers import AnnouncementSerializer
@@ -243,36 +246,160 @@ class AnnouncementViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                 if not recipients:
                     return
 
-                login_url = getattr(settings, 'HRMS_PORTAL_URL', "http://127.0.0.1:8000")
-                subject = f"[{announcement.priority.upper()}] Announcement: {announcement.title}"
+                def _resolve_portal_url():
+                    env_file = Path(settings.BASE_DIR) / ".env"
+                    if env_file.exists():
+                        try:
+                            with open(env_file, encoding="utf-8") as fh:
+                                for raw_line in fh:
+                                    line = raw_line.strip()
+                                    if line and not line.startswith("#") and "=" in line:
+                                        k, v = line.split("=", 1)
+                                        if k.strip() == "HRMS_PORTAL_URL":
+                                            val = v.strip().strip('"').strip("'")
+                                            if val:
+                                                return val.rstrip("/")
+                        except Exception:
+                            pass
+                    env_val = (os.getenv("HRMS_PORTAL_URL") or "").strip()
+                    if env_val:
+                        return env_val.rstrip("/")
+                    cfg_val = (getattr(settings, "HRMS_PORTAL_URL", "") or "").strip()
+                    return cfg_val.rstrip("/") if cfg_val else ""
+
+                portal_url = _resolve_portal_url()
+                subject = announcement.title
                 has_attachment = bool(announcement.attachment)
-                org_label = announcement.entity.name if announcement.entity else "Organization Team"
-                
-                body = f"""Hello Team,
-
-A new company announcement has been published:
-
-Title: {announcement.title}
-Priority: {announcement.priority}
-
-Details:
-{announcement.content}
-
-{'Note: This announcement includes an attachment. Please view it on the web portal or mobile app.' if has_attachment else ''}
-
-Portal URL: {login_url}
-
-Best regards,
-{org_label}
-"""
-                sender = getattr(settings, 'DEFAULT_FROM_EMAIL', None) or getattr(settings, 'EMAIL_HOST_USER', None) or 'noreply@hrms.local'
-                send_mail(
-                    subject,
-                    body,
-                    sender,
-                    list(recipients),
-                    fail_silently=True
+                org_label = (
+                    announcement.entity.name
+                    if announcement.entity
+                    else (
+                        creator_emp.site.name
+                        if (creator_emp and getattr(creator_emp, "site", None))
+                        else "Organization Team"
+                    )
                 )
+
+                safe_org = escape(org_label)
+                safe_title = escape(announcement.title or "")
+                safe_content_html = "<br/>".join(
+                    escape(announcement.content or "").splitlines()
+                )
+                safe_url = escape(portal_url)
+
+                priority_val = (announcement.priority or "Normal").strip().lower()
+                if priority_val == "urgent":
+                    accent_color = "#dc2626"
+                    header_bg = "linear-gradient(135deg, #7f1d1d 0%, #b91c1c 60%, #dc2626 100%)"
+                    header_fallback = "#991b1b"
+                    soft_bg = "#fef2f2"
+                elif priority_val == "important":
+                    accent_color = "#d97706"
+                    header_bg = "linear-gradient(135deg, #78350f 0%, #b45309 60%, #d97706 100%)"
+                    header_fallback = "#92400e"
+                    soft_bg = "#fffbeb"
+                else:
+                    accent_color = "#2563eb"
+                    header_bg = "linear-gradient(135deg, #0f172a 0%, #1e3a8a 55%, #2563eb 100%)"
+                    header_fallback = "#1e3a8a"
+                    soft_bg = "#f8fafc"
+
+                attachment_chip_html = (
+                    '<div style="margin-top:18px;display:inline-block;padding:7px 14px;border-radius:999px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:12px;font-weight:600;">&#128206; Attachment available on the portal</div>'
+                    if has_attachment
+                    else ""
+                )
+
+                cta_html = (
+                    f'''
+                    <div style="margin-top:28px;text-align:center;">
+                      <a href="{safe_url}" target="_blank" rel="noopener noreferrer"
+                         style="display:inline-block;background:{header_fallback};background-image:{header_bg};color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:13px 30px;border-radius:10px;letter-spacing:0.2px;box-shadow:0 4px 14px rgba(37,99,235,0.28);">
+                        View on Portal &rarr;
+                      </a>
+                    </div>
+                    '''
+                    if portal_url
+                    else ""
+                )
+
+                footer_link_html = (
+                    f'<p style="margin:6px 0 0;font-size:12px;"><a href="{safe_url}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;text-decoration:none;">{safe_url}</a></p>'
+                    if portal_url
+                    else ""
+                )
+
+                html_body = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+</head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;color:#0f172a;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f1f5f9;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="640" cellspacing="0" cellpadding="0" style="max-width:640px;width:100%;background-color:#ffffff;border-radius:18px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 12px 32px rgba(15,23,42,0.08);">
+          <tr>
+            <td style="background-color:{header_fallback};background-image:{header_bg};padding:28px 34px;color:#ffffff;">
+              <div style="font-size:12px;font-weight:600;letter-spacing:1.4px;text-transform:uppercase;color:rgba(255,255,255,0.78);margin-bottom:8px;">
+                {safe_org}
+              </div>
+              <h1 style="margin:0;font-size:24px;line-height:1.3;font-weight:700;color:#ffffff;letter-spacing:-0.3px;">
+                {safe_title}
+              </h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:32px 34px 28px;">
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.6;color:#475569;">
+                Hello Team,
+              </p>
+              <div style="background-color:{soft_bg};border-left:4px solid {accent_color};border-radius:10px;padding:20px 22px;font-size:15px;line-height:1.75;color:#1e293b;">
+                {safe_content_html}
+              </div>
+              {attachment_chip_html}
+              {cta_html}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:20px 34px 26px;background-color:#f8fafc;border-top:1px solid #e2e8f0;">
+              <p style="margin:0;font-size:13px;line-height:1.6;color:#64748b;">
+                Warm regards,<br/>
+                <strong style="color:#0f172a;">{safe_org}</strong>
+              </p>
+              {footer_link_html}
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
+
+                plain_lines = [
+                    "Hello Team,",
+                    "",
+                    announcement.title or "",
+                    "",
+                    announcement.content or "",
+                ]
+                if portal_url:
+                    plain_lines.extend(["", portal_url])
+                plain_lines.extend(["", "Warm regards,", org_label])
+                body = "\n".join(plain_lines)
+
+                sender = getattr(settings, 'DEFAULT_FROM_EMAIL', None) or getattr(settings, 'EMAIL_HOST_USER', None) or 'noreply@hrms.local'
+                msg = EmailMultiAlternatives(
+                    subject=subject,
+                    body=body,
+                    from_email=sender,
+                    to=[sender],
+                    bcc=list(recipients),
+                )
+                msg.attach_alternative(html_body, "text/html")
+                msg.send(fail_silently=True)
             except Exception as ex:
                 print(f"[Announcement Email Error] {ex}")
 

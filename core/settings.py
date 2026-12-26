@@ -24,7 +24,10 @@ if _env_path.exists():
             _line = _line.strip()
             if _line and not _line.startswith("#") and "=" in _line:
                 _k, _v = _line.split("=", 1)
-                os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+                _k_clean = _k.strip()
+                _v_clean = _v.strip().strip('"').strip("'")
+                if not os.environ.get(_k_clean):
+                    os.environ[_k_clean] = _v_clean
 
 # Configure DeepFace home directory inside project workspace to avoid Windows home permissions
 DEEPFACE_DIR = os.path.join(str(BASE_DIR), '.deepface')
