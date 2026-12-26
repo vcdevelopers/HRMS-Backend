@@ -857,14 +857,16 @@ class PayrollRunViewSet(DataIsolationMixin, viewsets.ModelViewSet):
             if entity_id:
                 entity_ids = [entity_id]
 
+        from authentication.permissions import isolate_queryset
+        allowed_entities = isolate_queryset(Entity.objects.all(), request.user)
         if entity_ids:
             if isinstance(entity_ids, str):
                 entity_ids = [
                     int(x.strip()) for x in entity_ids.split(",") if x.strip().isdigit()
                 ]
-            entities = Entity.objects.filter(id__in=entity_ids)
+            entities = allowed_entities.filter(id__in=entity_ids)
         else:
-            entities = Entity.objects.all()
+            entities = allowed_entities
 
         from payroll.models import SalaryStructure
 
@@ -3033,7 +3035,7 @@ class PayrollPreviewAPIView(APIView):
                 return Response({"error": "Period is required"}, status=400)
                 # Direct check for can_view_confidential without empty serializer context
             user = request.user
-            from authentication.permissions import is_ceo_user
+            from authentication.permissions import is_ceo_user, isolate_queryset
 
             can_view_confidential = is_ceo_user(user)
 
@@ -3044,15 +3046,16 @@ class PayrollPreviewAPIView(APIView):
             from payroll.engine import build_dag_and_sort
             from decimal import Decimal
 
+            allowed_entities = isolate_queryset(Entity.objects.all(), user)
             if entity_param and entity_param != "__all__":
                 entity_ids = [
                     int(x.strip())
                     for x in entity_param.split(",")
                     if x.strip().isdigit()
                 ]
-                entities = Entity.objects.filter(id__in=entity_ids)
+                entities = allowed_entities.filter(id__in=entity_ids)
             else:
-                entities = Entity.objects.all()
+                entities = allowed_entities
 
             results = []
             reset_attendance = (
@@ -3060,7 +3063,7 @@ class PayrollPreviewAPIView(APIView):
             )
 
             for entity in entities:
-                # Check if an existing run with payslips exists for this period and entity (e.g. Rejected, Draft, etc.)
+                # Check if an existing non-Draft run with payslips exists for this period and entity (e.g. Rejected, Approved, etc.)
                 # If so, load the saved payslips so user-edited attendance, payable days, and amounts are preserved!
                 existing_run = PayrollRun.objects.filter(
                     period=period, entity=entity
@@ -3069,10 +3072,11 @@ class PayrollPreviewAPIView(APIView):
                     not reset_attendance
                     and not (custom_start and custom_end)
                     and existing_run
+                    and existing_run.status != "Draft"
                     and existing_run.payslip_set.exists()
                 ):
                     slips = (
-                        existing_run.payslip_set.all()
+                        isolate_queryset(existing_run.payslip_set.all(), user)
                         .select_related(
                             "employee",
                             "employee__department",
@@ -3574,6 +3578,7 @@ class PayrollPreviewAPIView(APIView):
                 results.append(
                     {
                         "entity": entity.name,
+                        "entity_id": entity.id,
                         "employees": emp_count,
                         "gross": float(total_gross) if can_view_confidential else 0,
                         "deduction": (

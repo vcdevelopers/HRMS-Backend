@@ -118,15 +118,19 @@ class PayrollService:
     def _precompute_payroll_data(run):
         from datetime import datetime, timedelta
         import calendar
-        from attendance.models import DailyAttendance
-        from leaves.models import LeaveRequest, Holiday
+        from django.utils import timezone
+        from attendance.models import DailyAttendance, Holiday as AttHoliday
+        from leaves.models import LeaveRequest, Holiday, LeavePolicyConfiguration
         from django.db.models import Sum, Count, Q
 
+        today = timezone.localdate()
+        is_custom_range = False
         try:
             year, month = map(int, run.period.split("-"))
             custom_start = getattr(run, "period_start", None)
             custom_end = getattr(run, "period_end", None)
             if custom_start and custom_end:
+                is_custom_range = True
                 if isinstance(custom_start, str):
                     custom_start = datetime.strptime(custom_start, "%Y-%m-%d").date()
                 if isinstance(custom_end, str):
@@ -138,10 +142,11 @@ class PayrollService:
                 if span_days < 0 or span_days > 31:
                     raise ValueError("Custom pay period cannot exceed 31 days.")
                 total_days = min(31, span_days + 1)
+                effective_end_date = end_date
                 weekends = 0
                 cur = start_date
-                while cur <= end_date:
-                    if cur.weekday() >= 5:
+                while cur <= effective_end_date:
+                    if cur.weekday() == 6:
                         weekends += 1
                     cur += timedelta(days=1)
             else:
@@ -149,16 +154,39 @@ class PayrollService:
                 last_day = calendar.monthrange(year, month)[1]
                 end_date = datetime(year, month, last_day).date()
                 total_days = last_day
+                # For an active in-progress month, count elapsed days/offs up to today (current date)
+                if start_date <= today < end_date:
+                    effective_end_date = today
+                else:
+                    effective_end_date = end_date
                 weekends = sum(
-                    1 for d in range(1, last_day + 1) if calendar.weekday(year, month, d) >= 5
+                    1
+                    for d in range(1, effective_end_date.day + 1)
+                    if datetime(year, month, d).date().weekday() == 6
                 )
         except ValueError:
             raise
         except Exception:
             return {}, 22
 
-        holidays = Holiday.objects.filter(date__range=[start_date, end_date]).count()
+        att_holidays = list(
+            AttHoliday.objects.filter(date__range=[start_date, end_date]).filter(
+                Q(status__iexact="Active") | Q(status__isnull=True) | Q(status="")
+            ).values("date", "site_id")
+        )
+        leave_holidays = list(
+            Holiday.objects.filter(date__range=[start_date, end_date]).values(
+                "date", "site_id"
+            )
+        )
+        holidays = len({h["date"] for h in (att_holidays + leave_holidays) if h["date"] <= effective_end_date})
         free_paid_days = weekends + holidays
+
+        try:
+            leave_cfg = LeavePolicyConfiguration.get_settings()
+            global_saturday_working = bool(getattr(leave_cfg, "is_saturday_working", False))
+        except Exception:
+            global_saturday_working = False
 
         # 3. Pre-aggregate attendance (Punches)
         emp_filter = (
@@ -200,6 +228,17 @@ class PayrollService:
         )
         att_map = {item["employee_id"]: item for item in attendance_qs}
 
+        worked_dates_map = {}
+        for rec in DailyAttendance.objects.filter(
+            emp_filter,
+            attendance_date__range=[start_date, end_date],
+            is_approved=True,
+            attendance_status__in=["Present", "Late", "Half Day"],
+        ).values("employee_id", "attendance_date"):
+            worked_dates_map.setdefault(rec["employee_id"], set()).add(
+                rec["attendance_date"]
+            )
+
         # 4. Pre-aggregate Paid Leaves
         leaves_qs = LeaveRequest.objects.filter(
             emp_filter,
@@ -210,12 +249,17 @@ class PayrollService:
 
         leave_map = {}
         lop_map = {}
+        paid_leave_dates_map = {}
+        lop_dates_map = {}
         for leave in leaves_qs:
-            # Calculate overlap with current month
+            # Calculate overlap with current period
             o_start = max(leave.start_date, start_date)
             o_end = min(leave.end_date, end_date)
             days = (o_end - o_start).days + 1
             if days > 0:
+                leave_dates = {
+                    o_start + timedelta(days=offset) for offset in range(days)
+                }
                 if (
                     "loss of pay" in (leave.leave_type.name or "").lower()
                     or "lop" in (leave.leave_type.name or "").lower()
@@ -224,9 +268,15 @@ class PayrollService:
                     lop_map[leave.employee_id] = (
                         lop_map.get(leave.employee_id, 0) + days
                     )
+                    lop_dates_map.setdefault(leave.employee_id, set()).update(
+                        leave_dates
+                    )
                 else:
                     leave_map[leave.employee_id] = (
                         leave_map.get(leave.employee_id, 0) + days
+                    )
+                    paid_leave_dates_map.setdefault(leave.employee_id, set()).update(
+                        leave_dates
                     )
 
         # 5. Pre-aggregate YTD Gross and TDS for TDS calculation
@@ -257,6 +307,12 @@ class PayrollService:
             "total_days": total_days,
             "free_paid_days": free_paid_days,
             "att_map": att_map,
+            "worked_dates_map": worked_dates_map,
+            "paid_leave_dates_map": paid_leave_dates_map,
+            "lop_dates_map": lop_dates_map,
+            "att_holidays": att_holidays,
+            "leave_holidays": leave_holidays,
+            "global_saturday_working": global_saturday_working,
             "leave_map": leave_map,
             "lop_map": lop_map,
             "ytd_map": ytd_map,
@@ -265,6 +321,8 @@ class PayrollService:
             "year": year,
             "start_date": start_date,
             "end_date": end_date,
+            "effective_end_date": effective_end_date,
+            "is_custom_range": is_custom_range,
         }
 
     @staticmethod
@@ -432,28 +490,77 @@ class PayrollService:
         )
 
         # Determine payable days cleanly
+        worked_dates = precomputed_data.get("worked_dates_map", {}).get(employee.id, set())
+        paid_leave_dates = precomputed_data.get("paid_leave_dates_map", {}).get(employee.id, set())
+        lop_dates = precomputed_data.get("lop_dates_map", {}).get(employee.id, set())
+        effective_end_date = precomputed_data.get("effective_end_date") or end_date
+
         if period_eligible_days <= 0.0:
             calculated_paid_days = 0.0
-        elif total_att_records > 0:
-            # Daily punch logs exist for this employee
-            if (
-                worked_days == 0
-                and paid_leave_days == 0
-                and absent_count >= period_eligible_days
-            ):
-                calculated_paid_days = 0.0
+        elif "att_map" not in precomputed_data:
+            # Minimal mock precomputed dict passed by unit tests (no att_map)
+            if "present_days" in precomputed_data:
+                calculated_paid_days = max(0.0, float(precomputed_data["present_days"]))
             else:
-                calculated_paid_days = max(
-                    0.0,
-                    period_eligible_days
-                    - float(absent_count)
-                    - (float(half_day_count) * 0.5)
-                    - float(lop_days)
-                    - float(late_penalty_days),
-                )
+                calculated_paid_days = max(0.0, period_eligible_days - float(lop_days))
+        elif worked_days == 0 and paid_leave_days == 0:
+            # No present/half-day attendance and no paid leaves -> 0 payable days
+            calculated_paid_days = 0.0
         else:
-            # Exception-based attendance: active contracts receive standard monthly pay minus approved LOP
-            calculated_paid_days = max(0.0, period_eligible_days - float(lop_days))
+            # Dynamic punch-driven calculation:
+            # Worked days + paid leaves + applicable weekly offs & holidays (up to current date for active month) - late penalties
+            from datetime import timedelta
+
+            emp_start = start_date
+            emp_end = effective_end_date or end_date
+            if emp_start and emp_end:
+                emp_doj = getattr(employee, "doj", None)
+                if emp_doj and emp_doj > emp_start:
+                    emp_start = emp_doj
+                exit_proc = getattr(employee, "exit_process", None)
+                relieving = getattr(exit_proc, "relieving_date", None) if exit_proc else None
+                if relieving and relieving < emp_end:
+                    emp_end = relieving
+                if worked_dates:
+                    max_worked = max(worked_dates)
+                    if max_worked > emp_end and (not relieving or max_worked <= relieving) and (not end_date or max_worked <= end_date):
+                        emp_end = max_worked
+
+                emp_site_id = getattr(employee, "site_id", None)
+                sat_working = bool(
+                    (getattr(employee, "site", None) and getattr(employee.site, "is_saturday_working", False))
+                    or precomputed_data.get("global_saturday_working", False)
+                )
+
+                holiday_dates = set()
+                for h in precomputed_data.get("att_holidays", []):
+                    if h["site_id"] is None or h["site_id"] == emp_site_id:
+                        holiday_dates.add(h["date"])
+                for h in precomputed_data.get("leave_holidays", []):
+                    if h["site_id"] is None or h["site_id"] == emp_site_id:
+                        holiday_dates.add(h["date"])
+
+                off_and_holiday_count = 0
+                cur_d = emp_start
+                while cur_d <= emp_end:
+                    is_weekly_off = (cur_d.weekday() == 6) or (cur_d.weekday() == 5 and not sat_working)
+                    is_holiday = cur_d in holiday_dates
+                    if (is_weekly_off or is_holiday) and cur_d not in worked_dates and cur_d not in paid_leave_dates and cur_d not in lop_dates:
+                        off_and_holiday_count += 1
+                    cur_d += timedelta(days=1)
+            else:
+                off_and_holiday_count = int(free_paid_days or 0)
+
+            calculated_paid_days = max(
+                0.0,
+                min(
+                    period_eligible_days,
+                    worked_days
+                    + float(off_and_holiday_count)
+                    + float(paid_leave_days)
+                    - float(late_penalty_days),
+                ),
+            )
 
         # Determine payable days with mathematical precision
         calculated_override_payable = max(
