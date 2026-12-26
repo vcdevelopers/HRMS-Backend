@@ -44,6 +44,87 @@ from authentication.permissions import DataIsolationMixin
 from rest_framework.permissions import IsAuthenticated
 
 
+def _mask_breakdown_money(breakdown, hide_money):
+    """Mask currency values inside calculationBreakdown when confidential access is off while keeping reasons."""
+    if not breakdown or not hide_money:
+        return breakdown
+    import copy
+
+    masked = copy.deepcopy(breakdown)
+    summary = masked.get("summary")
+    if isinstance(summary, dict):
+        for k in (
+            "monthlyCtc",
+            "actualBaseEarnings",
+            "earnedBaseEarnings",
+            "lopProrationLoss",
+            "totalAdditions",
+            "grossEarnings",
+            "totalDeductions",
+            "netPay",
+        ):
+            if k in summary:
+                summary[k] = None
+    for row in masked.get("baseEarnings", []):
+        for k in ("actualAmount", "earnedAmount", "difference"):
+            if k in row:
+                row[k] = None
+    for row in masked.get("additions", []):
+        if "amount" in row:
+            row["amount"] = None
+    for row in masked.get("deductions", []):
+        if "amount" in row:
+            row["amount"] = None
+    return masked
+
+
+def _extract_slip_breakdown(slip):
+    """Return stored calculation_breakdown from slip snapshot or synthesize one from slip lines."""
+    snap = getattr(slip, "attendance_snapshot", None) or {}
+    if isinstance(snap, dict) and isinstance(snap.get("calculation_breakdown"), dict):
+        return snap["calculation_breakdown"]
+    from payroll.service import PayrollService
+
+    emp = slip.employee
+    total_d = float(slip.total_days or 30)
+    paid_d = float(slip.days_paid or 0)
+    ratio = (paid_d / total_d) if total_d > 0 else 1.0
+    line_items = [{"rule": l.rule, "amount": l.amount} for l in slip.lines.all() if l.rule]
+    full_amounts = {}
+    for item in line_items:
+        rule = item["rule"]
+        if getattr(rule, "type", "") == "Earning":
+            amt = float(item["amount"] or 0)
+            is_prorated = getattr(rule, "prorate", False) or getattr(rule, "calc", "") == "Balancing"
+            if is_prorated and ratio > 0 and ratio < 1:
+                full_amounts[rule.name] = round(amt / ratio, 2)
+            else:
+                full_amounts[rule.name] = amt
+    pseudo_ctx = {
+        "total_days": slip.total_days or 30,
+        "paid_days": slip.days_paid or 0,
+        "actual_present_days": slip.days_present or 0,
+        "half_day_count": slip.half_days or 0,
+        "paid_leave_days": slip.annual_leaves or 0,
+        "lop_days": slip.lop_days or 0,
+        "late_count": snap.get("late_count", 0) if isinstance(snap, dict) else 0,
+        "late_penalty_days": slip.late_penalty_days or 0,
+        "off_and_holiday_count": snap.get("off_and_holiday_count", 0) if isinstance(snap, dict) else 0,
+        "absent_days": max(0.0, total_d - paid_d),
+        "monthly_ctc": float(getattr(emp, "ctc", 0) or 0) / 12.0,
+    }
+    return PayrollService.build_calculation_breakdown(
+        emp,
+        slip.run,
+        pseudo_ctx,
+        line_items,
+        slip.gross,
+        slip.deductions,
+        slip.net,
+        extra_reasons={"full_amounts": full_amounts},
+    )
+
+
 class SalaryStructureViewSet(DataIsolationMixin, viewsets.ModelViewSet):
     rbac_module = "Salary Structure"
     permission_classes = [IsAuthenticated]
@@ -814,6 +895,7 @@ class PayrollRunViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                     "_entity": safe_entity,
                     "department": safe_dept,
                     "bankName": emp.bank_name or "",
+                    "bankAccountHolderName": getattr(emp, "bank_account_holder_name", "") or "",
                     "acNo": emp.bank_account or "",
                     "ifscCode": emp.ifsc or "",
                     "currentSalary": (
@@ -839,6 +921,9 @@ class PayrollRunViewSet(DataIsolationMixin, viewsets.ModelViewSet):
                     "payableSalary": float(slip.net) if can_view_confidential else 0,
                     "isConfidential": not can_view_confidential,
                     "components": components if can_view_confidential else {},
+                    "calculationBreakdown": _mask_breakdown_money(
+                        _extract_slip_breakdown(slip), not can_view_confidential
+                    ),
                 }
             )
 
@@ -3251,6 +3336,7 @@ class PayrollPreviewAPIView(APIView):
                                 "_entity": safe_entity,
                                 "department": safe_dept,
                                 "bankName": safe_bank or "",
+                                "bankAccountHolderName": getattr(emp, "bank_account_holder_name", "") or "",
                                 "acNo": safe_ac or "",
                                 "ifscCode": safe_ifsc or "",
                                 "currentSalary": (
@@ -3291,6 +3377,9 @@ class PayrollPreviewAPIView(APIView):
                                 "incentive": 0 if hide_money else sfloat(incentive),
                                 "payableSalary": 0 if hide_money else sfloat(slip.net),
                                 "isConfidential": hide_money,
+                                "calculationBreakdown": _mask_breakdown_money(
+                                    _extract_slip_breakdown(slip), hide_money
+                                ),
                                 "salaryStructure": (
                                     emp.salary_structure_id
                                     if getattr(emp, "salary_structure_id", None)
@@ -3530,6 +3619,7 @@ class PayrollPreviewAPIView(APIView):
                                 "entity": safe_entity,
                                 "department": safe_dept,
                                 "bankName": safe_bank or "",
+                                "bankAccountHolderName": getattr(emp, "bank_account_holder_name", "") or "",
                                 "acNo": safe_ac or "",
                                 "ifscCode": safe_ifsc or "",
                                 "currentSalary": (
@@ -3580,6 +3670,10 @@ class PayrollPreviewAPIView(APIView):
                                 "incentive": 0 if hide_money else sfloat(incentive),
                                 "payableSalary": 0 if hide_money else sfloat(net),
                                 "isConfidential": hide_money,
+                                "calculationBreakdown": _mask_breakdown_money(
+                                    getattr(emp, "_last_calculation_breakdown", None),
+                                    hide_money,
+                                ),
                                 "salaryStructure": (
                                     assigned_struct.id if assigned_struct else None
                                 ),

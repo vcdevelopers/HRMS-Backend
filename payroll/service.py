@@ -499,6 +499,7 @@ class PayrollService:
         lop_dates = precomputed_data.get("lop_dates_map", {}).get(employee.id, set())
         effective_end_date = precomputed_data.get("effective_end_date") or end_date
 
+        off_and_holiday_count = 0
         if period_eligible_days <= 0.0:
             calculated_paid_days = 0.0
         elif "att_map" not in precomputed_data:
@@ -663,6 +664,8 @@ class PayrollService:
             "lop_days": Decimal(str(lop_days)),
             "half_day_count": Decimal(str(half_day_count)),
             "late_penalty_days": Decimal(str(late_penalty_days)),
+            "late_count": int(late_count),
+            "off_and_holiday_count": int(off_and_holiday_count),
             "paid_days": Decimal(str(present_days)),
             "paid_leave_days": Decimal(str(paid_leave_days)),
             "annual_leaves": Decimal(str(paid_leave_days)),
@@ -675,6 +678,196 @@ class PayrollService:
             "late_deduction_amount": Decimal(
                 str(emp_att.get("total_late_deductions", 0) or 0)
             ),
+            "shift_name": (
+                shift_cfg["shift"].name
+                if shift_cfg.get("shift")
+                else "Default Shift"
+            ),
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
+            "effective_end_date": (
+                effective_end_date.isoformat() if effective_end_date else None
+            ),
+        }
+
+    @staticmethod
+    def build_calculation_breakdown(
+        employee,
+        run,
+        context,
+        line_items,
+        gross,
+        deductions,
+        net,
+        extra_reasons=None,
+    ):
+        extra = extra_reasons or {}
+        total_d = float(context.get("total_days") or 30)
+        paid_d = float(context.get("paid_days") or 0)
+        present_d = float(context.get("actual_present_days") or 0)
+        half_d = float(context.get("half_day_count") or 0)
+        paid_leave_d = float(context.get("paid_leave_days") or 0)
+        lop_d = float(context.get("lop_days") or 0)
+        late_cnt = int(context.get("late_count") or 0)
+        late_pen_d = float(context.get("late_penalty_days") or 0)
+        off_hol_d = float(context.get("off_and_holiday_count") or 0)
+        absent_d = float(context.get("absent_days") or 0)
+        unpaid_d = max(0.0, round(total_d - paid_d, 2))
+        ratio = (paid_d / total_d) if total_d > 0 else 1.0
+        monthly_ctc = float(context.get("monthly_ctc") or 0)
+
+        day_reasons = []
+        if present_d == 0 and paid_leave_d == 0:
+            day_reasons.append(
+                "No approved Present/Half-Day punches or Paid Leaves recorded in this cycle (0 Payable Days)."
+            )
+        else:
+            if present_d > 0:
+                day_reasons.append(
+                    f"Worked {present_d:g} day(s) from approved daily attendance."
+                )
+            if off_hol_d > 0:
+                day_reasons.append(
+                    f"Added {off_hol_d:g} paid Weekly Off / Holiday day(s) within eligible cycle dates."
+                )
+            if paid_leave_d > 0:
+                day_reasons.append(
+                    f"Added {paid_leave_d:g} approved Paid/Annual Leave day(s)."
+                )
+            if half_d > 0:
+                day_reasons.append(
+                    f"Half Days: {half_d:g} day(s) counted as 0.5× worked day ({half_d * 0.5:g} day reduction)."
+                )
+            if late_pen_d > 0:
+                day_reasons.append(
+                    f"Late Penalty: {late_cnt} Late mark(s) triggered {late_pen_d:g} day(s) deduction (0.5 day per 3 late marks)."
+                )
+            if lop_d > 0:
+                day_reasons.append(
+                    f"Approved Loss of Pay (LOP) Leave: {lop_d:g} day(s) unpaid."
+                )
+            if unpaid_d > 0:
+                day_reasons.append(
+                    f"Total unpaid / unworked days: {unpaid_d:g} out of {total_d:g} cycle days (Pay ratio {paid_d:g}/{total_d:g})."
+                )
+
+        emp_doj = getattr(employee, "doj", None)
+        if emp_doj and context.get("start_date"):
+            if str(emp_doj) > str(context.get("start_date")):
+                day_reasons.append(f"Date of Joining ({emp_doj}) fell mid-cycle.")
+        exit_proc = getattr(employee, "exit_process", None)
+        if exit_proc and getattr(exit_proc, "relieving_date", None):
+            rel = exit_proc.relieving_date
+            if context.get("end_date") and str(rel) < str(context.get("end_date")):
+                day_reasons.append(f"Exit Relieving Date ({rel}) ended eligibility early.")
+
+        base_earnings = []
+        additions = list(extra.get("additions", []))
+        deduction_items = list(extra.get("deductions", []))
+        exemptions = list(extra.get("exemptions", []))
+        addition_names = {a.get("name") for a in additions}
+        deduction_names = {d.get("name") for d in deduction_items}
+
+        actual_base_total = 0.0
+        earned_base_total = 0.0
+
+        for item in line_items:
+            rule = item.get("rule")
+            r_name = getattr(rule, "name", "") or "Component"
+            r_type = getattr(rule, "type", "Earning")
+            amt = float(item.get("amount") or 0)
+
+            if r_type == "Earning":
+                if r_name in addition_names:
+                    continue
+                is_prorated = getattr(rule, "prorate", False) or getattr(rule, "calc", "") == "Balancing"
+                full_amt = float(extra.get("full_amounts", {}).get(r_name, amt))
+                actual_base_total += full_amt
+                earned_base_total += amt
+                diff_amt = round(amt - full_amt, 2)
+                calc_label = getattr(rule, "calc", "") or "Formula"
+                val_label = getattr(rule, "value", None)
+                reason = (
+                    f"{calc_label}"
+                    + (f" ({val_label}%)" if calc_label == "% of CTC" and val_label is not None else "")
+                    + (
+                        f" — Prorated {paid_d:g}/{total_d:g} days"
+                        if is_prorated and unpaid_d > 0
+                        else (" — Full cycle pay" if is_prorated else " — Non-prorated fixed rule")
+                    )
+                )
+                base_earnings.append(
+                    {
+                        "name": r_name,
+                        "actualAmount": round(full_amt, 2),
+                        "earnedAmount": round(amt, 2),
+                        "difference": diff_amt,
+                        "reason": reason,
+                    }
+                )
+            elif r_type == "Deduction":
+                if r_name not in deduction_names:
+                    reason = extra.get("rule_reasons", {}).get(r_name) or (
+                        f"Salary structure deduction rule ({getattr(rule, 'formula', '') or getattr(rule, 'calc', 'Configured rule')})"
+                    )
+                    deduction_items.append(
+                        {
+                            "name": r_name,
+                            "category": "Statutory / Structure",
+                            "amount": round(amt, 2),
+                            "reason": reason,
+                        }
+                    )
+            elif r_type == "Employer Contribution":
+                if r_name not in deduction_names:
+                    exemptions.append(
+                        f"Employer Contribution tracked separately (not deducted from net): {r_name} = ₹{amt:,.2f}"
+                    )
+
+        lop_loss = max(0.0, round(actual_base_total - earned_base_total, 2))
+        if lop_loss > 0:
+            deduction_items.insert(
+                0,
+                {
+                    "name": "LOP / Attendance Proration Reduction",
+                    "category": "Attendance / Proration",
+                    "amount": lop_loss,
+                    "isProrationLoss": True,
+                    "reason": f"Monthly base reduced for {unpaid_d:g} unpaid day(s) out of {total_d:g} ({paid_d:g}/{total_d:g} payable). Reflected in Earned earnings above (not double-subtracted in Total Deductions).",
+                },
+            )
+
+        return {
+            "period": getattr(run, "period", None),
+            "attendance": {
+                "workingDays": total_d,
+                "workedDays": present_d,
+                "halfDays": half_d,
+                "paidLeaves": paid_leave_d,
+                "lopDays": lop_d,
+                "lateCount": late_cnt,
+                "latePenaltyDays": late_pen_d,
+                "offAndHolidays": off_hol_d,
+                "absentDays": absent_d,
+                "payableDays": paid_d,
+                "unpaidDays": unpaid_d,
+                "prorationRatio": round(ratio, 4),
+                "reasons": day_reasons,
+            },
+            "summary": {
+                "monthlyCtc": round(monthly_ctc, 2),
+                "actualBaseEarnings": round(actual_base_total, 2),
+                "earnedBaseEarnings": round(earned_base_total, 2),
+                "lopProrationLoss": lop_loss,
+                "totalAdditions": round(sum(float(a.get("amount") or 0) for a in additions), 2),
+                "grossEarnings": round(float(gross or 0), 2),
+                "totalDeductions": round(float(deductions or 0), 2),
+                "netPay": round(float(net or 0), 2),
+            },
+            "baseEarnings": base_earnings,
+            "additions": additions,
+            "deductions": deduction_items,
+            "notes": exemptions,
         }
 
     @staticmethod
@@ -695,6 +888,22 @@ class PayrollService:
         total_gross = Decimal("0.00")
         total_deductions = Decimal("0.00")
         line_items = []
+        extra_reasons = {
+            "additions": [],
+            "deductions": [],
+            "exemptions": [],
+            "full_amounts": {},
+            "rule_reasons": {},
+        }
+        full_ctx = {
+            **context,
+            "present_days": context.get("total_days", Decimal("30.00")),
+            "paid_days": context.get("total_days", Decimal("30.00")),
+            "basic": Decimal("0.00"),
+            "hra": Decimal("0.00"),
+            "non_balancing_gross": Decimal("0.00"),
+        }
+        full_non_bal_gross = Decimal("0.00")
 
         # Inject defaults to prevent engine crashes if components are completely deleted
         context["basic"] = Decimal("0.00")
@@ -726,12 +935,18 @@ class PayrollService:
                     or "PROFESSIONAL TAX" in r_name_upper
                     or r_name_upper == "PT"
                 ):
+                    extra_reasons["exemptions"].append(
+                        f"{rule.name} skipped: {worker_type} worker type is exempt from PF/ESIC/PT."
+                    )
                     continue
 
             # PF Applicability Filter for salaried staff
             if ("PROVIDENT" in r_name_upper or r_name_upper == "PF") and not getattr(
                 employee, "pf_applicable", False
             ):
+                extra_reasons["exemptions"].append(
+                    f"{rule.name} skipped: PF Applicable is disabled on employee profile."
+                )
                 continue
 
             # TDS / Income Tax Applicability Filter
@@ -873,8 +1088,37 @@ class PayrollService:
 
             if rule.type == "Earning":
                 total_gross += val
+                try:
+                    if rule.calc == "Balancing":
+                        full_val = max(
+                            Decimal("0.00"),
+                            (Decimal(str(employee.ctc or 0)) / Decimal("12.0"))
+                            - full_non_bal_gross,
+                        ).quantize(Decimal("0.01"), rounding=decimal.ROUND_HALF_UP)
+                    else:
+                        full_ctx["non_balancing_gross"] = full_non_bal_gross
+                        full_val = evaluate_component(rule, full_ctx)
+                        full_ctx[rule.name] = full_val
+                        if getattr(rule, "variable_code", None):
+                            full_ctx[rule.variable_code] = full_val
+                        if "basic" in name_lower:
+                            full_ctx["basic"] = full_val
+                        if "hra" in name_lower:
+                            full_ctx["hra"] = full_val
+                    full_non_bal_gross += full_val
+                    extra_reasons["full_amounts"][rule.name] = float(full_val)
+                except Exception:
+                    extra_reasons["full_amounts"][rule.name] = float(val)
             elif rule.type == "Deduction":
                 total_deductions += val
+                if "PROVIDENT" in r_name_upper or r_name_upper == "PF":
+                    extra_reasons["rule_reasons"][rule.name] = (
+                        f"Employee PF ({rule.value or 12}% of Earned Basic ₹{float(context.get('basic', 0)):,.2f})"
+                    )
+                elif "PROFESSIONAL TAX" in r_name_upper or r_name_upper == "PT":
+                    extra_reasons["rule_reasons"][rule.name] = (
+                        f"Statutory State Professional Tax ({rule.calc or 'Slab'})"
+                    )
             elif rule.type == "Employer Contribution":
                 pass
 
@@ -969,6 +1213,15 @@ class PayrollService:
                 line_items.append({"rule": virtual_tds_rule, "amount": tds_val})
                 context[rule_name] = tds_val
                 context["tds"] = tds_val
+                if is_professional_contractor:
+                    tds_reason = f"Contractor/Professional TDS u/s {sec_code} ({eff_rate}%)"
+                elif is_penalty:
+                    tds_reason = "Section 206AA 20% TDS Penalty (PAN not provided or invalid)"
+                elif emp_tds_rate and Decimal(str(emp_tds_rate)) > Decimal("0.00"):
+                    tds_reason = f"Custom employee TDS rate ({eff_rate}% of Gross Earnings)"
+                else:
+                    tds_reason = f"Projected annual Income Tax u/s {sec_code} ({getattr(employee, 'tax_regime', 'New')} Regime)"
+                extra_reasons["rule_reasons"][rule_name] = tds_reason
 
         # ==========================================
         # NPS (NATIONAL PENSION SYSTEM) INJECTION
@@ -1013,6 +1266,14 @@ class PayrollService:
                         },
                     )
                     line_items.append({"rule": virtual_nps_rule, "amount": emp_nps_mo})
+                    extra_reasons["deductions"].append(
+                        {
+                            "name": "NPS (Employee Contribution)",
+                            "category": "NPS Retirement",
+                            "amount": float(emp_nps_mo),
+                            "reason": f"Employee NPS contribution at {nps_sub.employee_percent}% of Monthly Basic (PRAN: {nps_sub.pran_number or 'Pending'})",
+                        }
+                    )
                 if er_nps_mo > Decimal("0.00"):
                     virtual_er_nps_rule, _ = ComponentRule.objects.get_or_create(
                         name="NPS (Employer Contribution)",
@@ -1024,6 +1285,9 @@ class PayrollService:
                         },
                     )
                     line_items.append({"rule": virtual_er_nps_rule, "amount": er_nps_mo})
+                    extra_reasons["exemptions"].append(
+                        f"Employer NPS contribution ({nps_sub.employer_percent}% of Basic = ₹{float(er_nps_mo):,.2f}) credited to NPS Wallet (not deducted from net pay)."
+                    )
         except Exception:
             pass
 
@@ -1062,6 +1326,17 @@ class PayrollService:
                 defaults={"formula": "0", "effective_from": "2020-01-01"},
             )
             line_items.append({"rule": virtual_rule, "amount": total_arrears})
+            extra_reasons["additions"].append(
+                {
+                    "name": "Retroactive Arrears",
+                    "amount": float(total_arrears),
+                    "reason": (
+                        "Manual arrears override applied in payroll review"
+                        if (emp_override and "arrears" in emp_override)
+                        else "Approved retroactive salary revision arrears merged into this pay cycle"
+                    ),
+                }
+            )
 
         # ==========================================
         # VARIABLE BONUS INJECTION
@@ -1097,6 +1372,17 @@ class PayrollService:
                 line_items.append(
                     {"rule": virtual_bonus_rule, "amount": round(bonus_amount, 2)}
                 )
+                extra_reasons["additions"].append(
+                    {
+                        "name": "Variable Bonus",
+                        "amount": float(round(bonus_amount, 2)),
+                        "reason": (
+                            f"Employee variable bonus ({bonus_type}: {bonus_val})"
+                            if bonus_type != "Monthly Salary"
+                            else f"Employee variable bonus ({getattr(employee, 'bonus_months', 1)} month(s) CTC)"
+                        ),
+                    }
+                )
 
         # ==========================================
         # AUTOMATED REIMBURSEMENT INJECTION
@@ -1127,6 +1413,13 @@ class PayrollService:
                 line_items.append(
                     {"rule": virtual_reimb_rule, "amount": reimbursement_amt}
                 )
+            extra_reasons["additions"].append(
+                {
+                    "name": "Reimbursement",
+                    "amount": float(reimbursement_amt),
+                    "reason": "Approved expense reimbursement claims settled in this payroll run",
+                }
+            )
 
         # ==========================================
         # OVERTIME (OT) PAY INJECTION
@@ -1182,6 +1475,13 @@ class PayrollService:
                     context["Overtime Allowance"] = ot_pay
                     context["overtimePay"] = ot_pay
                     context["ot_pay"] = ot_pay
+                    extra_reasons["additions"].append(
+                        {
+                            "name": "Overtime Allowance",
+                            "amount": float(ot_pay),
+                            "reason": f"{float(ot_hours):g} OT hrs × (Monthly CTC / {float(total_days):g} days / {float(base_h):g} hrs) × {float(multiplier):g}× ({context.get('shift_name', 'Shift')})",
+                        }
+                    )
 
         # ==========================================
         # LEAVE ENCASHMENT INJECTION
@@ -1233,6 +1533,13 @@ class PayrollService:
                             {
                                 "rule": virtual_leave_rule,
                                 "amount": round(encashment_amount, 2),
+                            }
+                        )
+                        extra_reasons["additions"].append(
+                            {
+                                "name": "Leave Encashment",
+                                "amount": float(round(encashment_amount, 2)),
+                                "reason": f"Encashment of {float(encashable_leaves):g} remaining Annual/Earned Leave day(s) × ₹{float(daily_rate):,.2f}/day",
                             }
                         )
 
@@ -1332,6 +1639,10 @@ class PayrollService:
                         context[item["rule"].name] = new_tds
                         context["tds"] = new_tds
                         context["Income Tax"] = new_tds
+                        if item["rule"].name not in extra_reasons["rule_reasons"]:
+                            extra_reasons["rule_reasons"][item["rule"].name] = (
+                                f"Income Tax (TDS) reconciled on final Gross Earnings ₹{float(total_gross):,.2f} ({getattr(employee, 'tax_regime', 'New')} Regime)"
+                            )
                     break
 
         # ==========================================
@@ -1354,6 +1665,14 @@ class PayrollService:
             )
             line_items.append(
                 {"rule": virtual_punct_rule, "amount": late_deduction_val}
+            )
+            extra_reasons["deductions"].append(
+                {
+                    "name": "Punctuality & Late Deductions",
+                    "category": "Attendance / Punctuality",
+                    "amount": float(late_deduction_val),
+                    "reason": f"Monetary punctuality slab penalty across {int(context.get('late_count') or 0)} late check-in(s) in this period",
+                }
             )
 
         # ==========================================
@@ -1415,6 +1734,14 @@ class PayrollService:
                     line_items.append(
                         {"rule": virtual_wallet_rule, "amount": wallet_deduction}
                     )
+                    extra_reasons["deductions"].append(
+                        {
+                            "name": "Security Deposit (Wallet)",
+                            "category": "Security Deposit",
+                            "amount": float(wallet_deduction),
+                            "reason": f"Security wallet accrual ({wallet_policy.deduction_basis}: {wallet_policy.deduction_rate}, balance ₹{float(current_bal):,.2f} / ceiling ₹{float(ceiling):,.2f})",
+                        }
+                    )
 
         # ==========================================
         # DISCIPLINARY MEMO DEDUCTIONS INJECTION
@@ -1443,6 +1770,16 @@ class PayrollService:
                     },
                 )
                 line_items.append({"rule": virtual_memo_rule, "amount": memo_val})
+                memo_date = getattr(memo, "incident_date", None) or getattr(memo, "created_at", None)
+                memo_date_str = memo_date.strftime("%Y-%m-%d") if memo_date else ""
+                extra_reasons["deductions"].append(
+                    {
+                        "name": f"Disciplinary Memo: {reason_clean}",
+                        "category": "Disciplinary Memo",
+                        "amount": float(memo_val),
+                        "reason": f"Disciplinary penalty: {reason_clean}" + (f" (Dated {memo_date_str})" if memo_date_str else ""),
+                    }
+                )
 
         # ==========================================
         # LOAN EMI DEDUCTIONS INJECTION
@@ -1476,6 +1813,23 @@ class PayrollService:
                         line_items.append(
                             {"rule": virtual_loan_rule, "amount": recoverable_emi}
                         )
+                        cap_note = (
+                            f" (capped from ₹{float(emi_val):,.2f} to available net pay)"
+                            if recoverable_emi < emi_val
+                            else ""
+                        )
+                        extra_reasons["deductions"].append(
+                            {
+                                "name": loan_name,
+                                "category": "Loan Recovery",
+                                "amount": float(recoverable_emi),
+                                "reason": f"Scheduled {loan.type} EMI for {period_str}{cap_note} (Outstanding: ₹{float(loan.outstanding or 0):,.2f})",
+                            }
+                        )
+                    elif emi_val > Decimal("0.00"):
+                        extra_reasons["exemptions"].append(
+                            f"Loan EMI ({loan.type}: ₹{float(emi_val):,.2f}) deferred — insufficient net pay capacity."
+                        )
                 elif inst and inst.status == "SKIPPED":
                     remarks = context.setdefault("loan_remarks", [])
                     strategy_label = (
@@ -1484,9 +1838,9 @@ class PayrollService:
                         else "Catch-up Next Month"
                     )
                     reason_info = f" ({inst.skip_reason})" if inst.skip_reason else ""
-                    remarks.append(
-                        f"EMI for {loan.type} deferred by Management [{strategy_label}]{reason_info}"
-                    )
+                    msg = f"EMI for {loan.type} deferred by Management [{strategy_label}]{reason_info}"
+                    remarks.append(msg)
+                    extra_reasons["exemptions"].append(msg)
 
         # ==========================================
         # SALARY ADVANCE RECOVERY INJECTION
@@ -1518,6 +1872,19 @@ class PayrollService:
                             },
                         )
                         line_items.append({"rule": adv_rule, "amount": recoverable_adv})
+                        cap_note = (
+                            f" (capped from ₹{float(rec_val):,.2f} to available net pay)"
+                            if recoverable_adv < rec_val
+                            else ""
+                        )
+                        extra_reasons["deductions"].append(
+                            {
+                                "name": "Salary Advance Recovery",
+                                "category": "Advance Recovery",
+                                "amount": float(recoverable_adv),
+                                "reason": f"Salary advance installment for {period_str}{cap_note} (Outstanding: ₹{float(adv.outstanding or 0):,.2f})",
+                            }
+                        )
 
         # ==========================================
         # 100% MATHEMATICAL PRECISION & INVARIANT VERIFICATION
@@ -1557,7 +1924,24 @@ class PayrollService:
                 Decimal("0.01"), rounding=decimal.ROUND_HALF_UP
             )
             net = Decimal("0.00")
+            extra_reasons["additions"].append(
+                {
+                    "name": "Negative Pay Adjustment",
+                    "amount": float(diff),
+                    "reason": "Balancing credit added because statutory/fixed deductions exceeded earned gross pay",
+                }
+            )
 
+        employee._last_calculation_breakdown = PayrollService.build_calculation_breakdown(
+            employee,
+            run,
+            context,
+            line_items,
+            total_gross,
+            total_deductions,
+            net,
+            extra_reasons=extra_reasons,
+        )
         return total_gross, total_deductions, net, line_items
 
     @staticmethod
@@ -1776,6 +2160,10 @@ class PayrollService:
                                 serializable_snapshot[k] = float(v)
                             elif isinstance(v, (int, float, str, bool)):
                                 serializable_snapshot[k] = v
+                        if getattr(emp, "_last_calculation_breakdown", None):
+                            serializable_snapshot["calculation_breakdown"] = (
+                                emp._last_calculation_breakdown
+                            )
 
                         if is_simulation:
                             slip = SimulatedPayslip(

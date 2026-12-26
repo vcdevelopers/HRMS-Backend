@@ -54,6 +54,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
         data['tdsRate'] = float(instance.tds_rate) if instance.tds_rate is not None else 10.0
         data['tdsLowerDeductionCert'] = instance.tds_lower_deduction_cert
         data['pfApplicable'] = instance.pf_applicable
+        data['bankAccountHolderName'] = instance.bank_account_holder_name or ""
             
         return data
 
@@ -81,6 +82,8 @@ class EmployeeSerializer(serializers.ModelSerializer):
             data['tds_lower_deduction_cert'] = data.pop('tdsLowerDeductionCert')
         if 'pfApplicable' in data:
             data['pf_applicable'] = data.pop('pfApplicable')
+        if 'bankAccountHolderName' in data:
+            data['bank_account_holder_name'] = data.pop('bankAccountHolderName')
 
         request = self.context.get('request')
         user = getattr(request, 'user', None) if request else None

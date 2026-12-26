@@ -89,6 +89,7 @@ class Employee(models.Model):
     uan = models.CharField(max_length=50, blank=True, null=True)
     esi = models.CharField(max_length=50, blank=True, null=True)
     bank_name = models.CharField(max_length=100, blank=True, null=True)
+    bank_account_holder_name = models.CharField(max_length=150, blank=True, null=True)
     bank_account = models.CharField(max_length=50, blank=True, null=True)
     ifsc = models.CharField(max_length=50, blank=True, null=True)
     salary_structure = models.ForeignKey('payroll.SalaryStructure', on_delete=models.SET_NULL, null=True, blank=True, related_name='employees')
