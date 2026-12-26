@@ -138,10 +138,14 @@ class PayrollService:
                 start_date = custom_start
                 end_date = custom_end
                 year, month = start_date.year, start_date.month
-                span_days = (end_date - start_date).days
-                if span_days < 0 or span_days > 31:
-                    raise ValueError("Custom pay period cannot exceed 31 days.")
-                total_days = min(31, span_days + 1)
+                if end_date < start_date:
+                    raise ValueError("End date must be on or after start date.")
+                inclusive_days = (end_date - start_date).days + 1
+                if inclusive_days > 31:
+                    raise ValueError(
+                        f"Custom pay period is {inclusive_days} days inclusive — maximum allowed is 31 days."
+                    )
+                total_days = inclusive_days
                 effective_end_date = end_date
                 weekends = 0
                 cur = start_date

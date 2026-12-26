@@ -357,12 +357,35 @@ class PayrollRunViewSet(DataIsolationMixin, viewsets.ModelViewSet):
         entity_id = request.data.get("entity")
         run_type = request.data.get("run_type", "Live")
 
+        p_start = request.data.get("period_start") or None
+        p_end = request.data.get("period_end") or None
+        if p_start and p_end:
+            from datetime import datetime
+            try:
+                cs = datetime.strptime(str(p_start), "%Y-%m-%d").date()
+                ce = datetime.strptime(str(p_end), "%Y-%m-%d").date()
+            except ValueError:
+                return Response({"error": "Invalid period_start or period_end format (use YYYY-MM-DD)."}, status=400)
+            if ce < cs:
+                return Response({"error": "End date must be on or after start date."}, status=400)
+            inclusive_days = (ce - cs).days + 1
+            if inclusive_days > 31:
+                return Response(
+                    {"error": f"Custom pay period is {inclusive_days} days inclusive — maximum allowed is 31 days."},
+                    status=400,
+                )
+
         # Prevent multiple runs for the same period and entity
         if period and entity_id:
             existing_run = PayrollRun.objects.filter(
                 period=period, entity_id=entity_id, run_type=run_type
             ).first()
             if existing_run:
+                if existing_run.status in ["Draft", "Rejected"]:
+                    if existing_run.period_start != p_start or existing_run.period_end != p_end:
+                        existing_run.period_start = p_start
+                        existing_run.period_end = p_end
+                        existing_run.save(update_fields=["period_start", "period_end"])
                 serializer = self.get_serializer(existing_run)
                 return Response(serializer.data, status=200)
 
@@ -2110,7 +2133,7 @@ class SalarySlipAPIView(APIView):
             db_slips = (
                 isolate_queryset(Payslip.objects.all(), user)
                 .filter(period=period)
-                .select_related("employee", "employee__manager", "employee__department")
+                .select_related("employee", "employee__manager", "employee__department", "run")
                 .prefetch_related("lines", "lines__rule")
             )
 
@@ -2191,13 +2214,53 @@ class SalarySlipAPIView(APIView):
                     except ValueError:
                         pass
 
-                emp_doj = emp.doj if emp.doj else month_start
-                calc_start = max(month_start, emp_doj)
+                slip_run = getattr(slip, "run", None) or run
+                eff_period_start = (
+                    slip_run.period_start
+                    if (slip_run and getattr(slip_run, "period_start", None))
+                    else month_start
+                )
+                eff_period_end = (
+                    slip_run.period_end
+                    if (slip_run and getattr(slip_run, "period_end", None))
+                    else month_end
+                )
+                emp_doj = emp.doj if emp.doj else eff_period_start
+                calc_start = max(eff_period_start, emp_doj)
+                calc_end = eff_period_end
+
+                from datetime import timedelta
+                from attendance.models import Holiday as AttHoliday
+                from leaves.models import Holiday as LeaveHoliday
+                from django.db.models import Q as _Q
+
+                def _count_period_holidays(s_date, e_date, emp_obj):
+                    emp_site_id = getattr(emp_obj, "site_id", None)
+                    h_dates = set()
+                    for hd, hsid in AttHoliday.objects.filter(
+                        date__range=[s_date, e_date]
+                    ).filter(
+                        _Q(status__iexact="Active") | _Q(status__isnull=True) | _Q(status="")
+                    ).values_list("date", "site_id"):
+                        if hsid is None or hsid == emp_site_id:
+                            h_dates.add(hd)
+                    for hd, hsid in LeaveHoliday.objects.filter(
+                        date__range=[s_date, e_date]
+                    ).values_list("date", "site_id"):
+                        if hsid is None or hsid == emp_site_id:
+                            h_dates.add(hd)
+                    count = 0
+                    cur = s_date
+                    while cur <= e_date:
+                        if cur.weekday() == 6 or cur in h_dates:
+                            count += 1
+                        cur += timedelta(days=1)
+                    return count
 
                 if slip.id and not is_draft:
                     days_present = float(slip.days_present or 0)
                     days_paid = float(slip.days_paid or 0)
-                    calc_days = int(slip.total_days or calc_days)
+                    calc_days = int(slip.total_days or (eff_period_end - eff_period_start).days + 1)
                     lop_days = float(slip.lop_days or 0)
                     half_day_count = float(slip.half_days or 0)
                     late_penalty_days = float(slip.late_penalty_days or 0)
@@ -2205,11 +2268,8 @@ class SalarySlipAPIView(APIView):
                     total_ot_hours = float(slip.ot_hours or 0)
                     paid_leave_days = float(slip.annual_leaves or 0)
                     days_absent = max(0.0, float(calc_days) - days_paid)
-                    days_off = sum(
-                        1
-                        for i in range(calc_days)
-                        if date.fromordinal(month_start.toordinal() + i).weekday() == 6
-                    )
+                    off_end = min(eff_period_end, eff_period_start + timedelta(days=max(0, calc_days - 1)))
+                    days_off = _count_period_holidays(eff_period_start, off_end, emp)
                 elif emp_doj > calc_end:
                     days_paid, days_present, days_off, days_absent, late_count = (
                         0,
@@ -2220,11 +2280,7 @@ class SalarySlipAPIView(APIView):
                     )
                 else:
                     calc_days = (calc_end - calc_start).days + 1
-                    days_off = sum(
-                        1
-                        for i in range(calc_days)
-                        if date.fromordinal(calc_start.toordinal() + i).weekday() == 6
-                    )
+                    days_off = _count_period_holidays(calc_start, calc_end, emp)
 
                     # Fix: calculate absences by counting present/late days, rather than relying on explicit 'Absent' records.
                     # Dynamic Punch-Driven Model
@@ -3023,8 +3079,14 @@ class PayrollPreviewAPIView(APIView):
                     return Response({"error": "Invalid period_start or period_end format (use YYYY-MM-DD)."}, status=400)
                 if custom_end < custom_start:
                     return Response({"error": "End date must be on or after start date."}, status=400)
-                if (custom_end - custom_start).days > 31:
-                    return Response({"error": "Custom pay period cannot exceed 31 days (e.g., Oct 25 to Nov 25)."}, status=400)
+                inclusive_days = (custom_end - custom_start).days + 1
+                if inclusive_days > 31:
+                    return Response(
+                        {
+                            "error": f"Custom pay period is {inclusive_days} days ({period_start_str} to {period_end_str} inclusive) — maximum allowed is 31 days."
+                        },
+                        status=400,
+                    )
             entity_param = request.query_params.get("entity")
             include_leaves_encashment_str = request.query_params.get(
                 "include_leaves_encashment", "false"
